@@ -1,4 +1,4 @@
-# University Student Information System API
+# University Student Information System API 
 
 REST API for university course registration and academic management.
 
