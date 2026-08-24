@@ -1,0 +1,4 @@
+-r requirements.txt
+
+# Load testing / profiling harness (loadtest/)
+requests>=2.32
