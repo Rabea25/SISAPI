@@ -1,9 +1,9 @@
 """
-Course registration.
+Course registration: what a student may take, and seating them in it.
 
-This module owns the one operation the whole system exists for: seating a
-student in a section. It is deliberately free of `request` and `Response` so it
-can be driven directly from a test with N threads.
+This module owns the one operation the whole system exists for. It is
+deliberately free of `request` and `Response` so it can be driven directly
+from a test with N threads.
 
 The concurrency story
 ---------------------
@@ -16,7 +16,7 @@ enrollments, then wrote if the answer was yes:
 
 Between those two statements sat an unbounded window. Under SQLite the global
 write lock happened to serialise requests so the window rarely opened -- at the
-cost of a 87% error rate. Under Postgres, which runs transactions genuinely in
+cost of an 87% error rate. Under Postgres, which runs transactions genuinely in
 parallel, every concurrent request read the same snapshot, every one of them
 concluded there was room, and every one of them took a seat. Eight students
 took the last three seats of a section.
@@ -37,34 +37,44 @@ A CheckConstraint (seats_taken <= capacity) backs it up, so even a future bug
 that writes the counter some other way cannot oversell: the write is rejected.
 """
 
+from dataclasses import dataclass, field
+
 from django.db import transaction
 from django.db.models import F, Sum
 
+from ..exceptions import RegistrationError
 from ..models import (
     PASSING_GRADES,
     Enrollment,
     Registration,
     SchedulePattern,
     StudentTermRecord,
-    Term,
     TimeSlot,
 )
 
+__all__ = [
+    "RegistrationError",
+    "RegistrationOutcome",
+    "RegistrationReceipt",
+    "apply_registrations",
+    "available_offerings",
+]
 
-class RegistrationError(Exception):
-    """A registration was rejected for a stated business reason."""
 
-    def __init__(self, message, registration_id=None, code="invalid"):
-        super().__init__(message)
-        self.message = message
-        self.registration_id = registration_id
-        self.code = code
+@dataclass
+class RegistrationOutcome:
+    registration_id: int
+    course_code: str
+    action: str
+    enrollment_id: int | None = None
 
-    def as_dict(self):
-        payload = {"error": self.message, "code": self.code}
-        if self.registration_id is not None:
-            payload["registrationId"] = self.registration_id
-        return payload
+
+@dataclass
+class RegistrationReceipt:
+    term: str
+    results: list[RegistrationOutcome]
+    registered_hours: int
+    credit_limit: int
 
 
 # ---------------------------------------------------------------------------
@@ -73,12 +83,13 @@ class RegistrationError(Exception):
 
 
 @transaction.atomic
-def apply_registrations(student, items):
+def apply_registrations(student, term, items):
     """
     Apply a batch of registration changes as one all-or-nothing operation.
 
-    `items` is a list of {"registrationId": int, "schedulePatterns": [{"patternId": int}]}.
-    An empty pattern list means "drop this course".
+    `items` are validated dicts: {"registration_id": int,
+    "schedule_patterns": [{"pattern_id": int}]}. An empty pattern list means
+    "drop this course".
 
     Either every item succeeds or the transaction rolls back and nothing
     changed -- including any seats already claimed earlier in the batch, which
@@ -86,16 +97,8 @@ def apply_registrations(student, items):
     and returned HTTP 200 listing "successful" writes that had already been
     discarded by a rollback.
     """
-    term = Term.current()
-    if term is None:
-        raise RegistrationError("No current term is configured.", code="no_term")
     if not term.registration_open:
         raise RegistrationError("Registration period is closed.", code="closed")
-
-    if not isinstance(items, list) or not items:
-        raise RegistrationError(
-            "Expected a non-empty list of registrations.", code="bad_request"
-        )
 
     results = [_apply_one(student, term, item) for item in items]
 
@@ -108,12 +111,12 @@ def apply_registrations(student, items):
     _enforce_no_timetable_conflict(student, term)
     record = _sync_term_record(student, term)
 
-    return {
-        "term": str(term),
-        "results": results,
-        "registeredHours": record.registered_hours,
-        "creditLimit": term.max_credit_hours,
-    }
+    return RegistrationReceipt(
+        term=str(term),
+        results=results,
+        registered_hours=record.registered_hours,
+        credit_limit=term.max_credit_hours,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -122,10 +125,7 @@ def apply_registrations(student, items):
 
 
 def _apply_one(student, term, item):
-    if not isinstance(item, dict):
-        raise RegistrationError("Each entry must be an object.", code="bad_request")
-
-    reg_id = item.get("registrationId")
+    reg_id = item["registration_id"]
     registration = (
         Registration.objects.select_related("course")
         .filter(id=reg_id, is_active=True, term=term)
@@ -138,10 +138,7 @@ def _apply_one(student, term, item):
             code="not_found",
         )
 
-    raw_patterns = item.get("schedulePatterns") or []
-    pattern_ids = {
-        p.get("patternId") for p in raw_patterns if isinstance(p, dict)
-    } - {None}
+    pattern_ids = {p["pattern_id"] for p in item.get("schedule_patterns") or []}
 
     enrollment = (
         Enrollment.objects.filter(student=student, registration=registration)
@@ -152,10 +149,10 @@ def _apply_one(student, term, item):
     # No patterns => drop.
     if not pattern_ids:
         if enrollment is None:
-            return _result(reg_id, registration, "no_change")
+            return _outcome(reg_id, registration, "no_change")
         _release_seats(set(enrollment.selected_patterns.values_list("id", flat=True)))
         enrollment.delete()
-        return _result(reg_id, registration, "dropped")
+        return _outcome(reg_id, registration, "dropped")
 
     _check_eligibility(student, registration, reg_id)
     patterns = _resolve_patterns(registration, pattern_ids, reg_id)
@@ -170,7 +167,7 @@ def _apply_one(student, term, item):
     if enrollment is not None and held == wanted:
         # Idempotent: re-submitting the same choice is not a second seat.
         # A client retrying after a timeout must not double-enroll.
-        return _result(reg_id, registration, "no_change", enrollment.id)
+        return _outcome(reg_id, registration, "no_change", enrollment.id)
 
     _release_seats(held - wanted)
     _claim_seats(wanted - held, patterns, reg_id)
@@ -185,20 +182,18 @@ def _apply_one(student, term, item):
             _supersede_earlier_attempts(student, registration, enrollment)
 
     enrollment.selected_patterns.set(patterns)
-    return _result(
+    return _outcome(
         reg_id, registration, "created" if created else "updated", enrollment.id
     )
 
 
-def _result(reg_id, registration, action, enrollment_id=None):
-    payload = {
-        "registrationId": reg_id,
-        "courseCode": registration.course.courseCode,
-        "action": action,
-    }
-    if enrollment_id is not None:
-        payload["enrollmentId"] = enrollment_id
-    return payload
+def _outcome(reg_id, registration, action, enrollment_id=None):
+    return RegistrationOutcome(
+        registration_id=reg_id,
+        course_code=registration.course.course_code,
+        action=action,
+        enrollment_id=enrollment_id,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -243,7 +238,7 @@ def _release_seats(pattern_ids):
 def _passed_course_codes(student):
     return set(
         Enrollment.objects.filter(
-            student=student, letterGrade__in=PASSING_GRADES
+            student=student, letter_grade__in=PASSING_GRADES
         ).values_list("registration__course_id", flat=True)
     )
 
@@ -252,16 +247,18 @@ def _check_eligibility(student, registration, reg_id):
     course = registration.course
     passed = _passed_course_codes(student)
 
-    if course.courseCode in passed:
+    if course.course_code in passed:
         raise RegistrationError(
-            f"{course.courseCode} has already been passed.", reg_id, code="already_passed"
+            f"{course.course_code} has already been passed.",
+            reg_id,
+            code="already_passed",
         )
 
     # Level 0 courses are open to everyone; otherwise the student must have
     # reached the course's level.
     if course.level and course.level > student.level:
         raise RegistrationError(
-            f"{course.courseCode} is a level {course.level} course; "
+            f"{course.course_code} is a level {course.level} course; "
             f"you are level {student.level}.",
             reg_id,
             code="level",
@@ -270,11 +267,11 @@ def _check_eligibility(student, registration, reg_id):
     # Prerequisites are re-checked here, server side, against the transcript.
     # The client sends a list of what it thinks is available; that list is a
     # suggestion, never an authorisation.
-    required = set(course.prerequisites.values_list("courseCode", flat=True))
+    required = set(course.prerequisites.values_list("course_code", flat=True))
     missing = required - passed
     if missing:
         raise RegistrationError(
-            f"{course.courseCode} requires: {', '.join(sorted(missing))}.",
+            f"{course.course_code} requires: {', '.join(sorted(missing))}.",
             reg_id,
             code="prerequisites",
         )
@@ -295,9 +292,7 @@ def _resolve_patterns(registration, pattern_ids, reg_id):
             "Cannot select two sections of the same type.", reg_id, code="duplicate_type"
         )
 
-    offered_types = set(
-        registration.patterns.values_list("pattern_type", flat=True)
-    )
+    offered_types = set(registration.patterns.values_list("pattern_type", flat=True))
     missing = offered_types - set(chosen_types)
     if missing:
         raise RegistrationError(
@@ -367,9 +362,9 @@ def _enforce_no_timetable_conflict(student, term):
             if later.start_period <= earlier.end_period:
                 raise RegistrationError(
                     f"Timetable clash on {earlier.get_day_display()}: "
-                    f"{earlier.pattern.registration.course.courseCode} "
+                    f"{earlier.pattern.registration.course.course_code} "
                     f"(P{earlier.start_period}-{earlier.end_period}) overlaps "
-                    f"{later.pattern.registration.course.courseCode} "
+                    f"{later.pattern.registration.course.course_code} "
                     f"(P{later.start_period}-{later.end_period}).",
                     code="conflict",
                 )
@@ -385,3 +380,188 @@ def _sync_term_record(student, term):
     )
     record.save(update_fields=["registered_hours"])
     return record
+
+
+# ---------------------------------------------------------------------------
+# Availability -- the read side of the same rules
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class SlotOption:
+    day: int
+    day_name: str
+    start_period: int
+    end_period: int
+    location: str | None
+    educator_id: str | None
+    educator_name: str | None
+
+
+@dataclass
+class PatternOption:
+    pattern_id: int
+    pattern_name: str
+    pattern_type: str
+    capacity: int
+    seats_taken: int
+    # The old response advertised total capacity and never mentioned how much
+    # of it was gone, so the client had no way to show a section as full.
+    seats_remaining: int
+    is_full: bool
+    time_slots: list[SlotOption] = field(default_factory=list)
+
+
+@dataclass
+class CourseOption:
+    registration_id: int
+    course_code: str
+    course_name: str
+    credits: int
+    level: int
+    group_number: int
+    is_enrolled: bool
+    seats_remaining: int
+    is_full: bool
+    schedule_patterns: list[PatternOption] = field(default_factory=list)
+
+
+@dataclass
+class Availability:
+    student_id: str
+    student_name: str
+    term: str
+    registration_open: bool
+    registered_hours: int
+    credit_limit: int
+    accessible_departments: list[str]
+    registrations_by_level: dict
+    total_eligible_courses: int
+
+
+def available_offerings(student, term):
+    """
+    Everything this student could register for right now.
+
+    Every rule the write path enforces is applied here too. The old version
+    applied none of them -- it did not check whether registration was even
+    open, ignored level and prerequisites, and reported total capacity rather
+    than free seats, so the UI could invite a student to register for a full
+    course they were not eligible for during a closed window.
+    """
+    passed = _passed_course_codes(student)
+    enrolled_now = set(
+        Enrollment.objects.filter(
+            student=student, registration__term=term
+        ).values_list("registration__course_id", flat=True)
+    )
+
+    departments = [student.department_id]
+    if student.level > 0:
+        departments.append("GP")
+
+    offerings = (
+        Registration.objects.filter(
+            is_active=True,
+            term=term,
+            course__departments__code__in=departments,
+        )
+        .exclude(course__course_code__in=passed)
+        # A course reachable through two of the student's departments used to
+        # come back twice, because filtering across a many-to-many joins one
+        # row per match.
+        .distinct()
+        .select_related("course")
+        .prefetch_related("course__prerequisites", "patterns__time_slots__educator")
+    )
+
+    registered_hours = (
+        Enrollment.objects.filter(student=student, registration__term=term).aggregate(
+            total=Sum("registration__course__credits")
+        )["total"]
+        or 0
+    )
+
+    by_level = {}
+    eligible = 0
+    for offering in offerings:
+        course = offering.course
+
+        if course.level and course.level > student.level:
+            continue
+        if set(course.prerequisites.values_list("course_code", flat=True)) - passed:
+            continue
+
+        eligible += 1
+        patterns = [_pattern_option(p) for p in offering.patterns.all()]
+        seats = _bookable_seats(patterns)
+
+        by_level.setdefault(course.level, []).append(
+            CourseOption(
+                registration_id=offering.id,
+                course_code=course.course_code,
+                course_name=course.course_name,
+                credits=course.credits,
+                level=course.level,
+                group_number=offering.group_number,
+                is_enrolled=course.course_code in enrolled_now,
+                seats_remaining=seats,
+                is_full=seats == 0,
+                schedule_patterns=patterns,
+            )
+        )
+
+    return Availability(
+        student_id=student.student_id,
+        student_name=student.name_en,
+        term=str(term),
+        # Availability is gated on the same flag the write path checks, so the
+        # UI cannot invite a student to register while it is closed.
+        registration_open=term.registration_open,
+        registered_hours=registered_hours,
+        credit_limit=term.max_credit_hours,
+        accessible_departments=departments,
+        registrations_by_level=by_level,
+        total_eligible_courses=eligible,
+    )
+
+
+def _pattern_option(pattern):
+    return PatternOption(
+        pattern_id=pattern.id,
+        pattern_name=pattern.pattern_name,
+        pattern_type=pattern.pattern_type,
+        capacity=pattern.capacity,
+        seats_taken=pattern.seats_taken,
+        seats_remaining=pattern.seats_remaining,
+        is_full=pattern.is_full,
+        time_slots=[
+            SlotOption(
+                day=slot.day,
+                day_name=slot.get_day_display(),
+                start_period=slot.start_period,
+                end_period=slot.end_period,
+                location=slot.location,
+                educator_id=slot.educator.educator_id if slot.educator else None,
+                educator_name=slot.educator.name_en if slot.educator else None,
+            )
+            for slot in pattern.time_slots.all()
+        ],
+    )
+
+
+def _bookable_seats(patterns):
+    """
+    How many students could still take this course.
+
+    A student takes ONE section of each type, so the course is bookable while
+    every type still has at least one open section. Taking the minimum across
+    all patterns instead reported a course as full whenever any single lab
+    filled up, even with a sibling lab sitting empty.
+    """
+    best_per_type = {}
+    for pattern in patterns:
+        best_per_type[pattern.pattern_type] = max(
+            best_per_type.get(pattern.pattern_type, 0), pattern.seats_remaining
+        )
+    return min(best_per_type.values()) if best_per_type else 0

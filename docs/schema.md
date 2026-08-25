@@ -151,8 +151,8 @@ erDiagram
         int registration_id FK "term reached through here"
         int attempt_number "NEW, retakes"
         bool counts_toward_gpa "NEW, retake policy"
-        decimal numericGrade
-        char letterGrade "choices, one grade scale"
+        decimal numeric_grade
+        char letter_grade "choices, one grade scale"
     }
     GradeAuditLog {
         int id PK
@@ -221,12 +221,18 @@ entering coursework alone scored the unsat exam as zero, stamped a failing
 grade, and counted it -- a student's GPA collapsed mid-term and recovered at
 the end.
 
-**What was deliberately left alone.** Field names are still mixed
-(`nameEn` beside `group_number`) and two educator endpoints still contain N+1
-queries. Renaming model fields before serializers own the JSON contract would
-silently change every API response, and fixing the N+1s inside a correctness
-change would have left the performance work with nothing to measure. Both are
-scheduled, with numbers recorded in `BENCHMARKS.md`.
+**Field names are snake_case; the JSON stays camelCase.** `nameEn` became
+`name_en`, `courseCode` became `course_code`, and so on. This had to wait until
+serializers owned the response shape: the old views built their dictionaries
+straight out of model attributes, so renaming a field would have renamed a key
+in every client payload at the same time. Serializers publish a camelCase name
+over a snake_case source, in both directions, so the two names are now
+independent -- see `betterAPI/serializers/base.py`.
+
+**What is still deliberately left alone.** Two educator endpoints contain N+1
+queries. Fixing them inside a correctness change would have left the
+performance work with nothing to measure; the current query counts are recorded
+in `BENCHMARKS.md`.
 
 **Migrations were squashed** from six to a single `0001_initial`. There is no
 production data to preserve, so the migration history was noise describing how a

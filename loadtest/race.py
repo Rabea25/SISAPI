@@ -53,7 +53,7 @@ def main():
 
     term = Term.current()
     reg = Registration.objects.select_related("course", "term").get(
-        course__courseCode=args.course, group_number=1, term=term)
+        course__course_code=args.course, group_number=1, term=term)
     pattern = SchedulePattern.objects.get(registration=reg, pattern_type="LEC")
 
     # Clean slate so repeated runs are comparable. seats_taken is reset with

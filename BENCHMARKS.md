@@ -488,3 +488,171 @@ pending change -> /student/info/   200   <-- should have been 403
 
 It now lives in the base class that `IsStudent`, `IsEducator` and `IsAdmin`
 inherit from, so a view cannot skip it by declaring its own permissions.
+
+---
+
+## v4 — code restructure
+
+No performance claim here either. This pass moves logic without changing what
+the API does, so the interesting number is how little moved: query counts per
+endpoint are identical to v2/v3, and the race behaves the same.
+
+| Endpoint | v2/v3 | v4 | |
+|---|---:|---:|---|
+| `/student/info/` | 5 q | 5 q | |
+| `/student/grades/` | 4 q | 4 q | |
+| `/student/current-semester/` | 5 q | 5 q | |
+| `/student/available-registrations/` | 32 q | 32 q | |
+| `/student/timetable/` | 7 q | 7 q | |
+| `/educator/info/` | 2 q | 2 q | |
+| `/educator/current-courses/` | 15 q | 15 q | still one COUNT per offering |
+| `/educator/course/{id}/` | 109 q | 109 q | still 2 queries per enrolled student |
+| `/students/` | 2 q | 2 q | still unpaginated |
+| `/enrollments/` | 3 q | 3 q | still unpaginated |
+
+```
+8 users / capacity 3     -> 3 enrolled, oversold 0, drift 0
+300 users / capacity 50  -> 50 enrolled, oversold 0, drift 0, p50 2295 ms
+```
+
+An identical query count after a rewrite this size is the point: had a
+`select_related` or a `prefetch_related` gone missing in the move, this table
+would say so immediately.
+
+### Where the code went
+
+| | before | after |
+|---|---:|---|
+| `views.py` | 1,057 lines | `views/` — 539 across `admin` / `auth` / `student` / `educator` / `common` |
+| `serializers.py` | 284 lines | `serializers/` — 830 across `base` / `crud` / `auth` / `student` / `educator` |
+| business logic | inline in handlers | `services/` — 1,225 across `registration` / `grades` / `gpa` / `transcript` / `timetable` / `teaching` |
+| error handling | `except Exception as e` per handler | `exceptions.py` — 165 lines, one handler |
+
+The total grew, which is expected: the response shapes that used to be
+dictionary literals inside `get()` are now declared types, and the same rules
+that were written twice are written once. What matters is that a handler is now
+three lines — fetch the caller, ask a service, hand the result to a serializer —
+and that everything worth testing is reachable without an HTTP request. That is
+what the test pass needs.
+
+### snake_case model fields, camelCase JSON
+
+`nameEn` became `name_en`, `courseCode` became `course_code`, `letterGrade`
+became `letter_grade`, and so on across four models. This is the item that had
+to wait: the old handlers built response dictionaries straight out of model
+attributes, so renaming a field would have renamed a key in every client's
+payload in the same commit.
+
+Rather than write `nameEn = CharField(source='name_en')` a few hundred times, a
+base class does it once:
+
+```python
+class CamelCaseFields:
+    def get_fields(self):
+        fields = super().get_fields()
+        renamed = {}
+        for name, field in fields.items():
+            camel = to_camel_case(name)
+            if camel != name:
+                if field.source is None:
+                    field.source = name
+                ...
+            renamed[camel] = field
+        return renamed
+```
+
+It works in both directions, so request bodies are camelCase too. Every
+endpoint's keys were compared against v3 field by field; they match, apart from
+the deliberate changes listed below.
+
+### Deliberate response changes
+
+Not everything stayed put, and the differences are all corrections rather than
+side effects of the move:
+
+| Endpoint | Change |
+|---|---|
+| `/student/grades/`, `/student/current-semester/` | `numericGrade`, `coursework` and `exam` return `null` when unmarked instead of `0`. "Not marked yet" and "scored zero" are different facts and the response now distinguishes them. |
+| `/student/grades/` | each course gains `hasGrade` / `isInProgress`, which the current-term endpoint already had |
+| `/student/info/` | `passedCreditHours` now comes from the same function the GPA uses, so a superseded retake attempt is not counted twice |
+| `/student/current-semester/` | gains `yearName` alongside `academicYear` |
+| admin CRUD | serializers list their fields explicitly instead of `fields = '__all__'`, and publish camelCase; `__all__` had been leaking every column of every model it touched |
+| `PUT .../grades/` | drops the always-empty `"failed": []` from success responses — failures are a 400 now, not a key in a 200 |
+| all endpoints | error bodies use the envelope above |
+
+Two things it has to handle that are easy to miss. `SerializerMethodField`
+derives its method name from the *published* field name, so without
+intervention `registrations_by_level` would go looking for
+`get_registrationsByLevel`. And DRF resolves `validate_<field>` hooks by
+published name too, which is why the password serializer validates in
+`validate()` rather than in `validate_current_password`.
+
+### One error shape
+
+Every handler used to end with some version of:
+
+```python
+except Exception as e:
+    return Response({"error": str(e)}, status=400)
+```
+
+Three problems. It catches bugs as though they were user mistakes, so a typo
+reports itself as a bad request. It ships internal text — including database
+errors, which quote SQL and column names — to the caller. And the shape was
+whatever that handler felt like: `{"error": "..."}`, `{"detail": "..."}`,
+`{"failed": [...]}`, sometimes a 200.
+
+Code that rejects something now raises a typed error saying why, and one
+handler turns those into HTTP. Every error from every endpoint:
+
+```json
+{"error": {"code": "credit_limit",
+           "message": "Credit limit exceeded: 24 hours registered, maximum is 21.",
+           "details": {"registrationId": 161}}}
+```
+
+`code` is stable and machine-readable; `message` is for humans; `details` only
+appears when there is more to say. Anything that is *not* a deliberate
+rejection is a bug, and falls through to Django's bare 500 — which says
+nothing, correctly.
+
+Measured across the API:
+
+```
+student -> /educator/info/     403  permission_denied   "This endpoint is for educators."
+educator -> another roster     403  permission_denied   "You do not teach this course."
+anonymous -> /student/info/    401  not_authenticated
+GET /educator/course/99999/    404  offering_not_found
+POST /students/ (blank names)  400  validation_error    details: per field
+POST /student/register/        400  credit_limit | closed | full | already_passed |
+                                    prerequisites | conflict | duplicate_type | ...
+PUT  .../grades/ (one bad row) 400  batch_rejected      details.failed: [...]
+```
+
+The last one is worth its own line. A batch containing one invalid entry now
+returns 400 with the failures listed and **nothing written** — re-read from the
+database afterwards, the good entry in the same batch is unchanged. The old
+endpoint rolled the transaction back, swallowed its own exception with a bare
+`pass`, and returned 200 listing the writes it had just discarded.
+
+### Rules that now have exactly one definition
+
+`is_passing()` was already the single pass/fail predicate; this pass finished
+the job for the rest. Prerequisite resolution, level eligibility, the credit
+cap, timetable conflict detection and seat claiming live in
+`services/registration.py` and are called by both the read path
+(`/student/available-registrations/`) and the write path (`/student/register/`).
+Previously the read path implemented none of them and the write path
+implemented some, which is how the UI could offer a student a full course they
+were not eligible for during a closed registration window.
+
+Request shape validation moved to serializers, so the service can assume
+well-formed input and concern itself only with rules. The old handler
+interleaved `isinstance(item, dict)` checks with business logic in the same
+loop.
+
+### Still open
+
+Throttling is still inert (no `DEFAULT_THROTTLE_RATES`), list endpoints are
+still unpaginated, the two educator N+1s are still there by design, and there
+are still no tests. Those are the next two passes.

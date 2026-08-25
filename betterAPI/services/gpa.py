@@ -23,7 +23,7 @@ def _weighted(enrollments):
     points = 0.0
     credits = 0
     for enrollment in enrollments:
-        pts = grade_points(enrollment.letterGrade)
+        pts = grade_points(enrollment.letter_grade)
         if pts is None:
             continue
         course_credits = enrollment.registration.course.credits
@@ -37,8 +37,8 @@ def _graded(student, **filters):
         Enrollment.objects.filter(
             student=student, counts_toward_gpa=True, **filters
         )
-        .exclude(letterGrade__isnull=True)
-        .exclude(letterGrade="")
+        .exclude(letter_grade__isnull=True)
+        .exclude(letter_grade="")
         .select_related("registration__course")
     )
 
@@ -68,7 +68,7 @@ def earned_hours(student, term=None):
     return sum(
         e.registration.course.credits
         for e in _graded(student, **filters)
-        if is_passing(e.letterGrade)
+        if is_passing(e.letter_grade)
     )
 
 

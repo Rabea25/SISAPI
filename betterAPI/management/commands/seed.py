@@ -10,7 +10,7 @@ random choice here is driven by a fixed-seed Random instance.
 NOTE ON PASSWORDS: every seeded user shares one password (SEED_PASSWORD) and
 one precomputed PBKDF2 hash. This is deliberate. Hashing 2000 passwords
 individually takes ~3 minutes, and more importantly the real app's
-"password == nationalId" scheme is being removed anyway. The load
+"password == national_id" scheme is being removed anyway. The load
 test authenticates once per virtual user and reuses the JWT, so password
 hashing never enters the measured path.
 """
@@ -130,7 +130,7 @@ class Command(BaseCommand):
             f"Current term: {current} (registration_open={current.registration_open})"
         ))
         self.stdout.write(self.style.SUCCESS(
-            f"Login: any studentId (10000..{10000 + opts['students'] - 1}) "
+            f"Login: any student_id (10000..{10000 + opts['students'] - 1}) "
             f"/ password '{SEED_PASSWORD}'"
         ))
         self.stdout.write(self.style.SUCCESS(
@@ -163,10 +163,10 @@ class Command(BaseCommand):
         objs = []
         for i in range(n):
             objs.append(Educator(
-                educatorId=str(50000 + i),
-                nameEn=f"Educator {i:03d}",
-                nameAr=f"مدرس {i:03d}",
-                nationalId=f"29{i:012d}",
+                educator_id=str(50000 + i),
+                name_en=f"Educator {i:03d}",
+                name_ar=f"مدرس {i:03d}",
+                national_id=f"29{i:012d}",
                 type=EDUCATOR_TYPES[i % len(EDUCATOR_TYPES)],
                 department=depts[rng.choice(codes)],
                 email=f"educator{i:03d}@university.edu",
@@ -185,8 +185,8 @@ class Command(BaseCommand):
         # eligibility failure during the load test would otherwise masquerade
         # as a capacity result.
         objs.append(Course(
-            courseCode=CONTENDED_COURSE_CODE,
-            courseName="University Elective (contended)",
+            course_code=CONTENDED_COURSE_CODE,
+            course_name="University Elective (contended)",
             credits=3, level=1, type="core",
             description="Load-test target course.",
         ))
@@ -194,8 +194,8 @@ class Command(BaseCommand):
         for i in range(n - 1):
             level = (i % 4) + 1
             objs.append(Course(
-                courseCode=f"{rng.choice(codes)}{level}{i:03d}"[:6],
-                courseName=f"Course {i:03d} (L{level})",
+                course_code=f"{rng.choice(codes)}{level}{i:03d}"[:6],
+                course_name=f"Course {i:03d} (L{level})",
                 credits=rng.choice([2, 3, 3, 3, 4]),
                 level=level,
                 type="core" if i % 3 else "specialization",
@@ -204,14 +204,14 @@ class Command(BaseCommand):
 
         seen, deduped = set(), []
         for c in objs:
-            if c.courseCode not in seen:
-                seen.add(c.courseCode)
+            if c.course_code not in seen:
+                seen.add(c.course_code)
                 deduped.append(c)
         Course.objects.bulk_create(deduped, ignore_conflicts=True)
         courses = list(Course.objects.all())
 
         for c in courses:
-            if c.courseCode == CONTENDED_COURSE_CODE:
+            if c.course_code == CONTENDED_COURSE_CODE:
                 c.departments.set([depts["GP"]])
             else:
                 picks = rng.sample(codes, rng.choice([1, 1, 2]))
@@ -221,7 +221,7 @@ class Command(BaseCommand):
         for c in courses:
             by_level.setdefault(c.level, []).append(c)
         for c in courses:
-            if c.courseCode == CONTENDED_COURSE_CODE:
+            if c.course_code == CONTENDED_COURSE_CODE:
                 continue
             lower = by_level.get(c.level - 1, [])
             if lower and rng.random() < 0.45:
@@ -237,18 +237,18 @@ class Command(BaseCommand):
             # level >= 1 so every student has GP access
             level = (i % 4) + 1
             objs.append(Student(
-                studentId=str(10000 + i),
-                nameEn=f"Student {i:04d}",
-                nameAr=f"طالب {i:04d}",
-                nationalId=f"30{i:012d}",
+                student_id=str(10000 + i),
+                name_en=f"Student {i:04d}",
+                name_ar=f"طالب {i:04d}",
+                national_id=f"30{i:012d}",
                 department=depts[codes[i % len(codes)]],
                 level=level,
-                earnedHours=level * 30,
-                dateOfBirth="2003-01-01",
+                earned_hours=level * 30,
+                date_of_birth="2003-01-01",
                 address=f"{i} University Road",
                 email=f"student{i:04d}@university.edu",
                 phone=f"0111{i:07d}",
-                Gender="male" if i % 2 else "female",
+                gender="male" if i % 2 else "female",
                 nationality="Egyptian",
                 status="active",
             ))
@@ -268,13 +268,13 @@ class Command(BaseCommand):
         """
         existing = set(User.objects.values_list("username", flat=True))
         new = [
-            User(username=s.studentId, password=pw_hash, is_active=True,
+            User(username=s.student_id, password=pw_hash, is_active=True,
                  role=User.Role.STUDENT, student=s, must_change_password=False)
-            for s in students if s.studentId not in existing
+            for s in students if s.student_id not in existing
         ] + [
-            User(username=e.educatorId, password=pw_hash, is_active=True,
+            User(username=e.educator_id, password=pw_hash, is_active=True,
                  role=User.Role.EDUCATOR, educator=e, must_change_password=False)
-            for e in educators if e.educatorId not in existing
+            for e in educators if e.educator_id not in existing
         ]
         User.objects.bulk_create(new, batch_size=500)
         self.stdout.write(f"  users: {len(new)} "
@@ -289,8 +289,8 @@ class Command(BaseCommand):
         """
         current = next(t for t in terms if t.is_current)
         past = [t for t in terms if not t.is_current]
-        contended = next(c for c in courses if c.courseCode == CONTENDED_COURSE_CODE)
-        others = [c for c in courses if c.courseCode != CONTENDED_COURSE_CODE]
+        contended = next(c for c in courses if c.course_code == CONTENDED_COURSE_CODE)
+        others = [c for c in courses if c.course_code != CONTENDED_COURSE_CODE]
 
         regs = [Registration(course=contended, term=current, group_number=1, is_active=True)]
         for c in others:
@@ -305,7 +305,7 @@ class Command(BaseCommand):
 
         patterns = []
         for r in regs:
-            is_contended = r.course.courseCode == CONTENDED_COURSE_CODE
+            is_contended = r.course.course_code == CONTENDED_COURSE_CODE
             base = CONTENDED_CAPACITY if is_contended else rng.choice([40, 60, 60, 80])
             patterns.append(SchedulePattern(
                 registration=r, pattern_name="Main Lecture",
@@ -335,7 +335,7 @@ class Command(BaseCommand):
 
         for reg_id, reg_patterns in by_reg.items():
             is_contended = (
-                reg_patterns[0].registration.course.courseCode == CONTENDED_COURSE_CODE
+                reg_patterns[0].registration.course.course_code == CONTENDED_COURSE_CODE
             )
             if is_contended:
                 slots.append(TimeSlot(
@@ -406,7 +406,7 @@ class Command(BaseCommand):
 
         by_term = {}
         for r in regs:
-            if r.course.courseCode == CONTENDED_COURSE_CODE:
+            if r.course.course_code == CONTENDED_COURSE_CODE:
                 continue  # left empty so the race starts from zero seats taken
             by_term.setdefault(r.term_id, []).append(r)
 
@@ -414,7 +414,7 @@ class Command(BaseCommand):
         for p in SchedulePattern.objects.all():
             patterns_by_reg.setdefault(p.registration_id, []).append(p)
 
-        credits = {c.courseCode: c.credits for c in Course.objects.all()}
+        credits = {c.course_code: c.credits for c in Course.objects.all()}
 
         enrollments = []
         records = []
@@ -443,12 +443,12 @@ class Command(BaseCommand):
                     exam = rng.randint(15, 50)
                     enrollments.append(Enrollment(
                         student=s, registration=r,
-                        letterGrade=grade, coursework=coursework, exam=exam,
+                        letter_grade=grade, coursework=coursework, exam=exam,
                         total=coursework + exam,
-                        # numericGrade holds the percentage directly. This is
+                        # numeric_grade holds the percentage directly. This is
                         # what overflowed the original numeric(3,2) column
                         # (defect #7) the moment it met a real database.
-                        numericGrade=coursework + exam,
+                        numeric_grade=coursework + exam,
                     ))
                     term_points += GRADE_POINTS[grade] * course_credits
                     term_credits += course_credits
@@ -542,7 +542,7 @@ class Command(BaseCommand):
         )
 
         contended = SchedulePattern.objects.filter(
-            registration__course__courseCode=CONTENDED_COURSE_CODE
+            registration__course__course_code=CONTENDED_COURSE_CODE
         ).first()
         self.stdout.write(
             f"  seats backfilled: {sum(counts.values())} across {len(patterns)} "

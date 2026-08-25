@@ -67,11 +67,11 @@ class User(AbstractUser):
     The authenticated account.
 
     Previously this was Django's stock User and the link to a domain record was
-    a naming convention: views did `Student.objects.get(studentId=request.user.username)`.
+    a naming convention: views did `Student.objects.get(student_id=request.user.username)`.
     That is not a foreign key, it is a string that happens to match, and the
-    database never enforced it. Worse, studentId and educatorId are separate
+    database never enforced it. Worse, student_id and educator_id are separate
     five-character spaces, so a student whose id collided with an educator's
-    resolved successfully in `Educator.objects.get(educatorId=request.user.username)`
+    resolved successfully in `Educator.objects.get(educator_id=request.user.username)`
     and could grade that educator's courses.
 
     A real one-to-one makes the association explicit, enforced, and impossible
@@ -126,9 +126,9 @@ class User(AbstractUser):
     @property
     def display_name(self):
         if self.student_id:
-            return self.student.nameEn
+            return self.student.name_en
         if self.educator_id:
-            return self.educator.nameEn
+            return self.educator.name_en
         return self.get_username()
 
 
@@ -204,34 +204,34 @@ class Department(models.Model):
 
 
 class Student(models.Model):
-    nameAr = models.CharField(max_length=200, blank=False)
-    nameEn = models.CharField(max_length=200, blank=False)
-    Gender = models.CharField(
+    name_ar = models.CharField(max_length=200, blank=False)
+    name_en = models.CharField(max_length=200, blank=False)
+    gender = models.CharField(
         choices=[("male", "male"), ("female", "female")], blank=True, null=True
     )
     nationality = models.CharField(max_length=50, null=True, blank=True)
     religion = models.CharField(max_length=50, null=True, blank=True)
-    homePhone = models.CharField(max_length=15, null=True, blank=True)
+    home_phone = models.CharField(max_length=15, null=True, blank=True)
     zipcode = models.CharField(max_length=20, null=True, blank=True)
-    studentId = models.CharField(
+    student_id = models.CharField(
         max_length=5, unique=True, blank=False, null=False, primary_key=True
     )
     level = models.SmallIntegerField(
         default=0, blank=True, null=False, validators=[MaxValueValidator(4)]
     )
-    earnedHours = models.SmallIntegerField(default=0, blank=True, null=False)
+    earned_hours = models.SmallIntegerField(default=0, blank=True, null=False)
     # PROTECT, not CASCADE: deleting a department used to delete every student
     # in it. An accidental admin action could erase thousands of records with
     # no warning and no way back.
     department = models.ForeignKey(
         "Department", on_delete=models.PROTECT, related_name="students"
     )
-    statusChoices = [
+    STATUS_CHOICES = [
         ("active", "Active"),
         ("inactive", "Inactive"),
         ("graduated", "Graduated"),
     ]
-    nationalId = models.CharField(
+    national_id = models.CharField(
         max_length=14,
         unique=True,
         blank=False,
@@ -239,20 +239,20 @@ class Student(models.Model):
         validators=[MinLengthValidator(14), MaxLengthValidator(14)],
     )
     status = models.CharField(
-        choices=statusChoices, max_length=10, default="active", blank=True, null=True
+        choices=STATUS_CHOICES, max_length=10, default="active", blank=True, null=True
     )
     email = models.EmailField(max_length=254, blank=True, null=True)
     phone = models.CharField(max_length=15, blank=True, null=True)
-    dateOfBirth = models.DateField(blank=False, null=False)
+    date_of_birth = models.DateField(blank=False, null=False)
     address = models.CharField(max_length=255, blank=False, null=False)
 
     def __str__(self):
-        return f"{self.nameAr} / {self.nameEn} "
+        return f"{self.name_ar} / {self.name_en} "
 
 
 class Course(models.Model):
-    courseName = models.CharField(max_length=200, blank=False, null=False)
-    courseCode = models.CharField(
+    course_name = models.CharField(max_length=200, blank=False, null=False)
+    course_code = models.CharField(
         max_length=6, unique=True, blank=False, null=False, primary_key=True
     )
     credits = models.SmallIntegerField(default=3, blank=False, null=False)
@@ -264,33 +264,33 @@ class Course(models.Model):
         related_name="courses",
         help_text="Departments that can access this course",
     )
-    typeChoices = [
+    TYPE_CHOICES = [
         ("core", "Core"),
         ("specialization", "Specialization"),
     ]
     type = models.CharField(
-        choices=typeChoices, max_length=15, default="core", blank=True, null=False
+        choices=TYPE_CHOICES, max_length=15, default="core", blank=True, null=False
     )
 
     def __str__(self):
-        return f"{self.courseName} ({self.courseCode})"
+        return f"{self.course_name} ({self.course_code})"
 
 
 class Educator(models.Model):
-    nameAr = models.CharField(max_length=200)
-    nameEn = models.CharField(max_length=200)
+    name_ar = models.CharField(max_length=200)
+    name_en = models.CharField(max_length=200)
     nationality = models.CharField(max_length=100, blank=True, null=True)
-    nationalId = models.CharField(max_length=14, unique=True, blank=False, null=False)
-    educatorId = models.CharField(
+    national_id = models.CharField(max_length=14, unique=True, blank=False, null=False)
+    educator_id = models.CharField(
         max_length=5, unique=True, blank=False, null=False, primary_key=True
     )
     address = models.CharField(max_length=255, blank=True, null=True)
-    homePhone = models.CharField(max_length=15, blank=True, null=True)
+    home_phone = models.CharField(max_length=15, blank=True, null=True)
     zipcode = models.CharField(max_length=20, blank=True, null=True)
-    dateOfBirth = models.DateField(blank=True, null=True)
+    date_of_birth = models.DateField(blank=True, null=True)
     degrees = models.TextField(blank=True, default=" ", null=True)
     email = models.EmailField(max_length=254, blank=True, null=True)
-    type_choices = [
+    TYPE_CHOICES = [
         ("Teaching Assistant", "Teaching Assistant"),
         ("Lecturer", "Lecturer"),
         ("Assistant Professor", "Assistant Professor"),
@@ -298,7 +298,7 @@ class Educator(models.Model):
         ("Professor", "Professor"),
     ]
     type = models.CharField(
-        max_length=30, choices=type_choices, blank=False, null=False, default="Lecturer"
+        max_length=30, choices=TYPE_CHOICES, blank=False, null=False, default="Lecturer"
     )
     phone = models.CharField(max_length=15, blank=True, null=True)
     department = models.ForeignKey(
@@ -310,7 +310,7 @@ class Educator(models.Model):
     )
 
     def __str__(self):
-        return f"{self.nameAr} / {self.nameEn}"
+        return f"{self.name_ar} / {self.name_en}"
 
 
 class StudentTermRecord(models.Model):
@@ -342,7 +342,7 @@ class StudentTermRecord(models.Model):
         indexes = [models.Index(fields=["student", "term"])]
 
     def __str__(self):
-        return f"{self.student.nameEn} - {self.term}"
+        return f"{self.student.name_en} - {self.term}"
 
 
 class Registration(models.Model):
@@ -382,7 +382,7 @@ class Registration(models.Model):
         ]
 
     def __str__(self):
-        return f"{self.course.courseCode} - Group {self.group_number} ({self.term})"
+        return f"{self.course.course_code} - Group {self.group_number} ({self.term})"
 
     @property
     def level(self):
@@ -435,7 +435,7 @@ class SchedulePattern(models.Model):
         return self.seats_taken >= self.capacity
 
     def __str__(self):
-        return f"{self.registration.course.courseCode} - {self.pattern_name}"
+        return f"{self.registration.course.course_code} - {self.pattern_name}"
 
 
 class TimeSlot(models.Model):
@@ -522,19 +522,19 @@ class Enrollment(models.Model):
     # history stays visible without being counted twice.
     counts_toward_gpa = models.BooleanField(default=True)
 
-    letterGrade = models.CharField(
+    letter_grade = models.CharField(
         max_length=2, choices=GRADE_CHOICES, blank=True, null=True
     )
-    numericGrade = models.DecimalField(
+    numeric_grade = models.DecimalField(
         max_digits=5, decimal_places=2, default=None, blank=True, null=True
     )
     # Component marks default to NULL, not 0. "Not marked yet" and "scored
     # zero" are different facts, and defaulting to 0 collapsed them: an exam
     # that had not been sat counted as a zero, so entering coursework alone
     # produced a failing letter grade that immediately dragged the GPA down.
-    courseworkMax = models.SmallIntegerField(default=50, blank=True, null=True)
+    coursework_max = models.SmallIntegerField(default=50, blank=True, null=True)
     coursework = models.SmallIntegerField(default=None, blank=True, null=True)
-    examMax = models.SmallIntegerField(default=50, blank=True, null=True)
+    exam_max = models.SmallIntegerField(default=50, blank=True, null=True)
     exam = models.SmallIntegerField(default=None, blank=True, null=True)
     total = models.SmallIntegerField(default=None, blank=True, null=True)
 
@@ -552,7 +552,7 @@ class Enrollment(models.Model):
         ]
 
     def __str__(self):
-        return f"{self.student.nameEn} - {self.registration.course.courseCode}"
+        return f"{self.student.name_en} - {self.registration.course.course_code}"
 
     @property
     def term(self):
@@ -560,7 +560,7 @@ class Enrollment(models.Model):
 
     @property
     def is_passed(self):
-        return is_passing(self.letterGrade)
+        return is_passing(self.letter_grade)
 
     @property
     def is_graded(self):
@@ -581,15 +581,15 @@ class Enrollment(models.Model):
         self.total = sum(entered) if entered else None
 
         if not self.is_graded:
-            self.letterGrade = None
-            self.numericGrade = None
+            self.letter_grade = None
+            self.numeric_grade = None
             return
 
-        max_total = (self.courseworkMax or 50) + (self.examMax or 50)
+        max_total = (self.coursework_max or 50) + (self.exam_max or 50)
         percentage = (self.total / max_total) * 100 if max_total > 0 else 0
 
-        self.letterGrade = letter_for_percentage(percentage)
-        self.numericGrade = round(percentage, 2)
+        self.letter_grade = letter_for_percentage(percentage)
+        self.numeric_grade = round(percentage, 2)
 
     def get_all_time_slots(self):
         return TimeSlot.objects.filter(pattern__in=self.selected_patterns.all())

@@ -32,25 +32,25 @@ class DepartmentAdmin(admin.ModelAdmin):
 
 @admin.register(Student)
 class StudentAdmin(admin.ModelAdmin):
-    list_display = ("studentId", "nameEn", "department", "level", "earnedHours", "status")
+    list_display = ("student_id", "name_en", "department", "level", "earned_hours", "status")
     list_filter = ("department", "level", "status")
-    search_fields = ("studentId", "nameEn", "nameAr", "email")
+    search_fields = ("student_id", "name_en", "name_ar", "email")
     list_select_related = ("department",)
 
 
 @admin.register(Educator)
 class EducatorAdmin(admin.ModelAdmin):
-    list_display = ("educatorId", "nameEn", "type", "department")
+    list_display = ("educator_id", "name_en", "type", "department")
     list_filter = ("type", "department")
-    search_fields = ("educatorId", "nameEn", "nameAr", "email")
+    search_fields = ("educator_id", "name_en", "name_ar", "email")
     list_select_related = ("department",)
 
 
 @admin.register(Course)
 class CourseAdmin(admin.ModelAdmin):
-    list_display = ("courseCode", "courseName", "credits", "level", "type")
+    list_display = ("course_code", "course_name", "credits", "level", "type")
     list_filter = ("level", "type", "departments")
-    search_fields = ("courseCode", "courseName")
+    search_fields = ("course_code", "course_name")
     filter_horizontal = ("prerequisites", "departments")
 
 
@@ -58,7 +58,7 @@ class CourseAdmin(admin.ModelAdmin):
 class StudentTermRecordAdmin(admin.ModelAdmin):
     list_display = ("student", "term", "gpa", "cgpa", "registered_hours", "earned_hours")
     list_filter = ("term",)
-    search_fields = ("student__studentId", "student__nameEn")
+    search_fields = ("student__student_id", "student__name_en")
     list_select_related = ("student", "term")
 
 
@@ -72,7 +72,7 @@ class SchedulePatternInline(admin.TabularInline):
 class RegistrationAdmin(admin.ModelAdmin):
     list_display = ("__str__", "course", "term", "group_number", "is_active")
     list_filter = ("term", "is_active")
-    search_fields = ("course__courseCode", "course__courseName")
+    search_fields = ("course__course_code", "course__course_name")
     list_select_related = ("course", "term")
     inlines = [SchedulePatternInline]
 
@@ -81,7 +81,7 @@ class RegistrationAdmin(admin.ModelAdmin):
 class SchedulePatternAdmin(admin.ModelAdmin):
     list_display = ("__str__", "pattern_type", "capacity", "seats_taken", "seats_remaining")
     list_filter = ("pattern_type", "registration__term")
-    search_fields = ("pattern_name", "registration__course__courseCode")
+    search_fields = ("pattern_name", "registration__course__course_code")
     list_select_related = ("registration__course",)
     # seats_taken is maintained by the registration service's conditional
     # UPDATE. Editing it by hand here would let an admin walk straight past
@@ -99,10 +99,10 @@ class TimeSlotAdmin(admin.ModelAdmin):
 @admin.register(Enrollment)
 class EnrollmentAdmin(admin.ModelAdmin):
     list_display = ("student", "registration", "attempt_number", "counts_toward_gpa",
-                    "letterGrade", "total")
-    list_filter = ("registration__term", "letterGrade", "counts_toward_gpa")
-    search_fields = ("student__studentId", "student__nameEn",
-                     "registration__course__courseCode")
+                    "letter_grade", "total")
+    list_filter = ("registration__term", "letter_grade", "counts_toward_gpa")
+    search_fields = ("student__student_id", "student__name_en",
+                     "registration__course__course_code")
     list_select_related = ("student", "registration__course", "registration__term")
     filter_horizontal = ("selected_patterns",)
 
@@ -112,7 +112,7 @@ class GradeAuditLogAdmin(admin.ModelAdmin):
     list_display = ("enrollment", "changed_by", "changed_at",
                     "old_letter", "new_letter")
     list_filter = ("changed_at",)
-    search_fields = ("enrollment__student__studentId",)
+    search_fields = ("enrollment__student__student_id",)
     list_select_related = ("enrollment__student", "changed_by")
     # Append-only: an audit trail an admin can edit is not an audit trail.
     def has_change_permission(self, request, obj=None):

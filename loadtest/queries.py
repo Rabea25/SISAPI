@@ -113,10 +113,10 @@ def main():
             ).distinct().count()
             if n > best_n:
                 best, best_n, best_reg = e, n, r
-    print(f"\n  [busiest educator: {best.educatorId} "
+    print(f"\n  [busiest educator: {best.educator_id} "
           f"teaching reg#{best_reg.id} with {best_n} enrolled students]")
 
-    etok = token(c, best.educatorId)
+    etok = token(c, best.educator_id)
     profile("educator info", c, "GET", "/educator/info/", etok)
     profile("educator courses", c, "GET", "/educator/current-courses/", etok)
     profile(f"educator roster ({best_n} students)", c, "GET",

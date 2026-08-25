@@ -110,6 +110,9 @@ REST_FRAMEWORK = {
         # around it. The change-password endpoint opts out explicitly.
         "betterAPI.permissions.PasswordChangeNotPending",
     ],
+    # One error shape for the whole API, and internal exception text never
+    # reaches a client. See betterAPI/exceptions.py.
+    "EXCEPTION_HANDLER": "betterAPI.exceptions.exception_handler",
     # NOTE: throttle classes are attached to views but no DEFAULT_THROTTLE_RATES
     # is set, so DRF resolves rate=None and allow_request() always returns True.
     # Throttling is currently inert. Fixed in the performance pass, together
