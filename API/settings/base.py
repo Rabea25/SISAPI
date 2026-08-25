@@ -36,10 +36,14 @@ INSTALLED_APPS = [
     # anything rather than just deleting the token client-side.
     "rest_framework_simplejwt.token_blacklist",
     "corsheaders",
+    "drf_spectacular",
     "betterAPI",
 ]
 
 MIDDLEWARE = [
+    # First, so every later line -- including anything the security middleware
+    # rejects -- carries a request id.
+    "betterAPI.observability.RequestLogMiddleware",
     "django.middleware.security.SecurityMiddleware",
     "django.contrib.sessions.middleware.SessionMiddleware",
     "corsheaders.middleware.CorsMiddleware",
@@ -113,11 +117,24 @@ REST_FRAMEWORK = {
     # One error shape for the whole API, and internal exception text never
     # reaches a client. See betterAPI/exceptions.py.
     "EXCEPTION_HANDLER": "betterAPI.exceptions.exception_handler",
-    # NOTE: throttle classes are attached to views but no DEFAULT_THROTTLE_RATES
-    # is set, so DRF resolves rate=None and allow_request() always returns True.
-    # Throttling is currently inert. Fixed in the performance pass, together
-    # with moving the throttle backend to Redis so counters are shared across
-    # gunicorn workers.
+    # Every list endpoint used to return the entire table.
+    "DEFAULT_PAGINATION_CLASS": "betterAPI.pagination.DefaultPagination",
+    "PAGE_SIZE": 50,
+    # The schema is generated from the serializers rather than maintained by
+    # hand. A hand-written document drifts the first time nobody updates it;
+    # a generated one cannot describe a field that does not exist.
+    "DEFAULT_SCHEMA_CLASS": "drf_spectacular.openapi.AutoSchema",
+    # Without these, DRF resolves rate=None and allow_request() returns True
+    # immediately -- the throttle classes on every view were decorative. The
+    # counters live in the default cache, which is Redis, so they are shared
+    # across gunicorn workers rather than counted separately in each one.
+    "DEFAULT_THROTTLE_RATES": {
+        "anon": env("THROTTLE_ANON", default="60/min"),
+        "user": env("THROTTLE_USER", default="240/min"),
+        # Per username, not per IP -- see betterAPI/throttling.py.
+        "login": env("THROTTLE_LOGIN", default="10/min"),
+        "registration": env("THROTTLE_REGISTRATION", default="30/min"),
+    },
 }
 
 SIMPLE_JWT = {
@@ -161,3 +178,75 @@ CACHES = {
 }
 
 DJANGO_REDIS_IGNORE_EXCEPTIONS = True
+
+
+# --- OpenAPI ---
+
+SPECTACULAR_SETTINGS = {
+    "TITLE": "SISAPI",
+    "DESCRIPTION": (
+        "University Student Information System. Course registration, grade "
+        "entry, transcripts and timetables.\n\n"
+        "All request and response bodies are camelCase. Errors share one "
+        "envelope: `{\"error\": {\"code\", \"message\", \"details\"}}`, "
+        "where `code` is stable and machine-readable."
+    ),
+    "VERSION": "2.0.0",
+    "SERVE_INCLUDE_SCHEMA": False,
+    "COMPONENT_SPLIT_REQUEST": True,
+    "SCHEMA_PATH_PREFIX": "/",
+    "SORT_OPERATIONS": False,
+    # Course.type and Educator.type are different enumerations that happen to
+    # share a field name; without this they collide into "TypeB0fEnum".
+    "ENUM_NAME_OVERRIDES": {
+        "CourseTypeEnum": "betterAPI.models.Course.TYPE_CHOICES",
+        "EducatorTypeEnum": "betterAPI.models.Educator.TYPE_CHOICES",
+    },
+    "TAGS": [
+        {"name": "auth", "description": "Tokens, accounts and passwords."},
+        {"name": "student", "description": "The student's own record."},
+        {"name": "educator", "description": "Teaching, rosters and grade entry."},
+        {"name": "admin", "description": "Administrative CRUD. Staff only."},
+        {"name": "ops", "description": "Health and readiness."},
+    ],
+}
+
+
+# --- logging ---
+#
+# One JSON object per line. Prose logs are readable when you are watching one
+# process and unusable across forty gunicorn workers interleaving output; a log
+# store can index fields, and `requestId` ties every line from one request
+# together. See betterAPI/observability.py.
+
+LOG_LEVEL = env("LOG_LEVEL", default="INFO")
+
+LOGGING = {
+    "version": 1,
+    "disable_existing_loggers": False,
+    "filters": {
+        "request_id": {"()": "betterAPI.observability.RequestIdFilter"},
+    },
+    "formatters": {
+        "json": {"()": "betterAPI.observability.JsonFormatter"},
+        "console": {
+            "format": "{levelname} {name} [{request_id}] {message}",
+            "style": "{",
+        },
+    },
+    "handlers": {
+        "stdout": {
+            "class": "logging.StreamHandler",
+            "filters": ["request_id"],
+            "formatter": env("LOG_FORMAT", default="json"),
+        },
+    },
+    "root": {"handlers": ["stdout"], "level": LOG_LEVEL},
+    "loggers": {
+        # Request lines come from the middleware, which records status and
+        # duration. Django's own server log would duplicate them.
+        "django.server": {"handlers": [], "propagate": False},
+        "django.request": {"level": "ERROR", "propagate": True},
+        "sisapi": {"level": LOG_LEVEL, "propagate": True},
+    },
+}

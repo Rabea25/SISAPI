@@ -1,5 +1,6 @@
 """Educator-facing endpoints."""
 
+from drf_spectacular.utils import extend_schema
 from rest_framework import generics, status
 from rest_framework.response import Response
 
@@ -12,6 +13,7 @@ from ..services import timetable as timetable_service
 from .common import THROTTLES, current_term, educator_of, offering_or_404
 
 
+@extend_schema(tags=["educator"], summary="The caller's own profile")
 class EducatorInfo(generics.RetrieveAPIView):
     throttle_classes = THROTTLES
     permission_classes = [IsEducator]
@@ -21,6 +23,7 @@ class EducatorInfo(generics.RetrieveAPIView):
         return educator_of(self.request)
 
 
+@extend_schema(tags=["educator"], summary="Offerings this educator teaches this term")
 class EducatorCoursesView(generics.RetrieveAPIView):
     throttle_classes = THROTTLES
     permission_classes = [IsEducator]
@@ -38,6 +41,20 @@ class EducatorCoursesView(generics.RetrieveAPIView):
         }
 
 
+@extend_schema(
+    tags=["educator"],
+    summary="Roster and gradebook for one offering",
+    description=(
+        "Lists only the students in sections this educator actually teaches. "
+        "Ownership is checked as an object permission, so an educator asking "
+        "for somebody else's course gets 403 rather than a filtered list."
+    ),
+    responses={
+        200: serializers.RosterSerializer,
+        403: serializers.ErrorSerializer,
+        404: serializers.ErrorSerializer,
+    },
+)
 class EducatorCourseInfo(generics.RetrieveAPIView):
     throttle_classes = THROTTLES
     # Ownership is one rule with one definition (TeachesRegistration), applied
@@ -52,6 +69,26 @@ class EducatorCourseInfo(generics.RetrieveAPIView):
         return grades_service.build_roster(registration, self.request.user.educator)
 
 
+@extend_schema(
+    tags=["educator"],
+    summary="Enter marks for a batch of students",
+    description=(
+        "All updates land or none do. A single invalid entry returns 400 with "
+        "the failures listed and nothing written.\n\n"
+        "`coursework` and `exam` are optional, and absent is not the same as "
+        "null: absent leaves that component alone, null clears it back to "
+        "unmarked. A letter grade is only assigned once both components are "
+        "present -- grading an exam nobody has sat would count toward the GPA."
+        "\n\nTeaching Assistants may send `coursework` but not `exam`."
+    ),
+    request=serializers.GradeUpdateSerializer(many=True),
+    responses={
+        200: serializers.GradeBatchResultSerializer,
+        400: serializers.ErrorSerializer,
+        403: serializers.ErrorSerializer,
+        404: serializers.ErrorSerializer,
+    },
+)
 class EducatorUpdateGrades(generics.GenericAPIView):
     """Batch grade entry. All updates land, or none do."""
 
@@ -84,6 +121,7 @@ class EducatorUpdateGrades(generics.GenericAPIView):
         )
 
 
+@extend_schema(tags=["educator"], summary="Teaching schedule")
 class EducatorTimetableView(generics.RetrieveAPIView):
     throttle_classes = THROTTLES
     permission_classes = [IsEducator]

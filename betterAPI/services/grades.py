@@ -11,9 +11,10 @@ that nothing had been saved.
 from dataclasses import dataclass, field
 
 from django.db import transaction
+from django.db.models import Prefetch
 
 from ..exceptions import GradeBatchRejected, GradeEntryError
-from ..models import Enrollment, GradeAuditLog
+from ..models import Enrollment, GradeAuditLog, SchedulePattern
 from . import gpa as gpa_service
 
 
@@ -72,23 +73,40 @@ class Roster:
 
 
 def build_roster(registration, educator):
-    """The educator's view of one offering: who is in it and what they scored."""
+    """
+    The educator's view of one offering: who is in it and what they scored.
+
+    This used to cost two queries per enrolled student -- one `.exists()` to
+    decide whether the educator taught them, and one to fetch the sections they
+    were in. On a 51-student roster that was 102 round trips.
+
+    Both questions are answered by the same set of rows: the sections of this
+    offering that this educator teaches. Resolve that once, use it to filter the
+    enrollments, and hand it to `Prefetch` so each enrollment arrives with its
+    own slice already attached.
+    """
+    taught_sections = SchedulePattern.objects.filter(
+        registration=registration, time_slots__educator=educator
+    ).distinct()
+
     enrollments = (
-        Enrollment.objects.filter(registration=registration)
+        Enrollment.objects.filter(
+            registration=registration, selected_patterns__in=taught_sections
+        )
+        .distinct()
         .select_related("student", "student__department")
-        .prefetch_related("selected_patterns__time_slots")
+        .prefetch_related(
+            Prefetch(
+                "selected_patterns",
+                queryset=taught_sections,
+                to_attr="sections_taught_by_educator",
+            )
+        )
     )
 
     rows = []
     for enrollment in enrollments:
-        # Two queries per enrolled student (defect #16). Deliberately unchanged
-        # here; the performance pass rewrites it as one annotated query and
-        # measures the difference.
-        if not enrollment.selected_patterns.filter(time_slots__educator=educator).exists():
-            continue
-        taught = enrollment.selected_patterns.filter(
-            time_slots__educator=educator
-        ).distinct()
+        taught = enrollment.sections_taught_by_educator
 
         rows.append(
             RosterEntry(

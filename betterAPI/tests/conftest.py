@@ -3,6 +3,7 @@
 import json
 
 import pytest
+from django.core.cache import cache
 from rest_framework_simplejwt.tokens import AccessToken
 
 from .factories import (
@@ -18,6 +19,19 @@ from .factories import (
     TermFactory,
     TimeSlotFactory,
 )
+
+
+@pytest.fixture(autouse=True)
+def clear_throttle_history():
+    """
+    Throttle counters live in the cache and are keyed per user or per username,
+    not per test. Without this a test that makes several requests inherits the
+    tally of whatever ran before it, and the suite starts failing based on
+    execution order.
+    """
+    cache.clear()
+    yield
+    cache.clear()
 
 
 class ApiClient:

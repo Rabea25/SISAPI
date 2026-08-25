@@ -120,6 +120,19 @@ class GradeChangeSerializer(CamelCaseSerializer):
     numeric_grade = serializers.FloatField(allow_null=True)
 
 
+class GradeBatchResultSerializer(CamelCaseSerializer):
+    """
+    What a successful batch returns.
+
+    There is no `failed` key. Failures are a 400 carrying the rejected entries,
+    because the batch is all-or-nothing -- an always-empty list in a 200 was a
+    leftover from when this endpoint reported success for discarded writes.
+    """
+
+    successful = GradeChangeSerializer(many=True)
+    message = serializers.CharField()
+
+
 class EducatorTimetableSerializer(CamelCaseSerializer):
     educator_id = serializers.CharField()
     educator_name = serializers.CharField()

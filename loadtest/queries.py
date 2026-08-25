@@ -8,6 +8,12 @@ amount of caching or extra hardware fixes that -- it just moves the cost.
     python loadtest/queries.py
 
 Runs in-process against the Django test client; no server required.
+
+Every measurement is taken with a COLD cache. That keeps the numbers
+comparable with the ones recorded before any caching existed, and it measures
+the work rather than the memo of it. Endpoints that are cached are then
+measured a second time warm, and both are reported -- the gap between the two
+is the cache's actual contribution.
 """
 
 import os, sys, time, re
@@ -44,7 +50,12 @@ def token(client, username):
     return r.json()["access"]
 
 
-def profile(label, client, method, url, tok, body=None):
+def profile(label, client, method, url, tok, body=None, warm=False):
+    """Measure one request. Cold by default; `warm=True` measures a repeat."""
+    from django.core.cache import cache
+
+    if not warm:
+        cache.clear()
     headers = {"HTTP_AUTHORIZATION": f"Bearer {tok}"}
     crashed = None
     with CaptureQueriesContext(connection) as ctx:
@@ -75,7 +86,8 @@ def profile(label, client, method, url, tok, body=None):
     print(f"\n  {label}")
     print(f"    {method} {url}")
     print(f"    status {r.status_code}   {elapsed:8.1f} ms   "
-          f"{n:5d} queries   {size/1024:7.1f} KB")
+          f"{n:5d} queries   {size/1024:7.1f} KB"
+          f"{'   [warm cache]' if warm else ''}")
     if dupes:
         print(f"    repeated query shapes (N+1 signature):")
         for s, c in dupes:
@@ -95,6 +107,10 @@ def main():
     profile("full transcript", c, "GET", "/student/grades/", stok)
     profile("current semester", c, "GET", "/student/current-semester/", stok)
     profile("available registrations", c, "GET", "/student/available-registrations/", stok)
+    # The same call again, against the catalogue the previous one built. Seat
+    # counts are still read live -- only the catalogue is cached.
+    profile("available registrations", c, "GET", "/student/available-registrations/",
+            stok, warm=True)
     profile("student timetable", c, "GET", "/student/timetable/", stok)
 
     # Pick the educator whose roster is largest -- that is where an N+1 hurts.

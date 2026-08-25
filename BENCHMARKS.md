@@ -805,3 +805,320 @@ behaviour: MD5 password hashing (Django's real hasher is slow *by design* —
 Postgres is not swapped for SQLite. It cannot be: SQLite's global write lock
 serialises the writes the concurrency test exists to overlap, so the test would
 pass against broken code.
+
+---
+
+## v6 — performance
+
+Correctness was locked first and the tests were written second, so this pass
+could change how the work is done without wondering whether it still did the
+right thing. Every number below was taken against the same deterministic
+fixture as v0.
+
+### Read path
+
+Cold cache throughout, so these stay comparable with every earlier row.
+
+| Endpoint | v2–v5 | v6 | |
+|---|---:|---:|---|
+| `/student/info/` | 5 q · 14 ms | 5 q · 21 ms | unchanged |
+| `/student/grades/` | 4 q · 8 ms | 4 q · 15 ms | unchanged |
+| `/student/current-semester/` | 5 q · 11 ms | 5 q · 13 ms | unchanged |
+| `/student/available-registrations/` | 32 q · 69 ms | **10 q · 60 ms** | N+1 removed, three scans merged into one |
+| `/student/available-registrations/` (warm) | — | **4 q · 19 ms** | catalogue cached |
+| `/student/timetable/` | 7 q · 13 ms | 7 q · 17 ms | unchanged |
+| `/educator/info/` | 2 q · 4 ms | 2 q · 5 ms | unchanged |
+| `/educator/current-courses/` | 15 q · 44 ms | **5 q · 15 ms** | one annotation instead of a COUNT per offering |
+| `/educator/course/{id}/` | 109 q · 168 ms | **6 q · 25 ms** | 2 queries per student → a filtered Prefetch |
+| `/students/` | 2 q · 92 ms · 728 KB | 3 q · 9 ms · **18 KB** | paginated |
+| `/enrollments/` | 3 q · **6,319 ms** · 9.6 MB | 4 q · **25 ms** · **17.6 KB** | paginated |
+
+The roster is the headline: **109 queries to 6**, and it no longer grows with
+the roster. `/enrollments/` is the largest single number in the file — six and a
+third seconds to serialise 27,577 objects into a 9.6 MB response, on an endpoint
+with no defence against being called.
+
+### Write path, under a real server
+
+`manage.py runserver` is a development server and says so in its own
+documentation. Every earlier benchmark ran against it, which is where the
+connection resets in v2–v5 came from.
+
+| 300 users, capacity 50 | v5 (runserver) | v6 (gunicorn, 40 workers) |
+|---|---:|---:|
+| throughput | 66.7 req/s | **241.1 req/s** |
+| p50 | 2,295 ms | **899 ms** |
+| p95 | 3,557 ms | **1,076 ms** |
+| p99 | 4,202 ms | **1,181 ms** |
+| wall clock | 4.49 s | **1.24 s** |
+| failed connections | 110 | **0** |
+| oversold | 0 | 0 |
+| counter drift | 0 | 0 |
+
+At 600 concurrent users: 381 req/s, p50 868 ms, 550 correct rejections, still
+zero oversold and zero drift. Latency barely moves between 300 and 600 because
+the workers are no longer the constraint.
+
+### A trap worth recording: persistent connections need a bounded pool
+
+`CONN_MAX_AGE = 60` removes a TCP connect, TLS handshake and Postgres
+authentication from every single request -- work that never appears in a query
+profile because it is not a query. It also assumes something: that the number
+of things holding a connection is bounded.
+
+The **same v6 code** on runserver, which spawns an unbounded thread per
+request:
+
+```
+300 users -> 36.6 req/s, p50 4,117 ms
+status codes {200: 50, 500: 97, 0: 109, 400: 21}
+240x OperationalError: FATAL: sorry, too many clients already
+```
+
+Persistent connections made runserver *worse* than it was without them. 300
+concurrent threads each holding a connection against `max_connections = 100`
+is a queue that cannot drain. gunicorn's fixed 40 workers bound it by
+construction, which is why `gunicorn.conf.py` derives the worker count from a
+connection budget rather than from `2 x cores + 1` alone -- the formula asks
+for 49 on this machine, and 49 workers plus a second replica would not fit.
+
+Worth noting what did *not* happen in that run: oversold stayed 0 through 97
+server errors. Failures degrade safely because the capacity rule lives in the
+database, not in the application.
+
+### Caching: what is cached, and what deliberately is not
+
+The expensive part of `/student/available-registrations/` is assembling the
+term's catalogue -- offerings, sections, meeting times, prerequisite chains --
+and it is byte-identical for every student in a cohort. A department of 400
+students built it 400 times.
+
+Free seats are the opposite. They change several times a second during
+registration week, and a stale one is a student told to take a section that
+filled thirty seconds ago.
+
+So the catalogue is cached and the seat counts are read live, then merged:
+
+```python
+catalogue  = course_catalogue(term, departments)   # Redis, 15 min
+seats_taken = _live_seat_counts(term)              # one query, every time
+```
+
+Caching the whole response would have been faster and wrong. A test asserts
+the structural half of that guarantee -- the cached type has no seat field to
+go stale -- and another asserts the behavioural half, that a seat taken by one
+student is visible to the next request from another.
+
+Invalidation is by version counter, not key deletion. A catalogue key depends
+on the term and the caller's departments, so there is no small set of keys to
+delete when an offering changes, and `KEYS`/`SCAN` sweeps against Redis are
+the thing you regret at scale. Bumping an integer that forms part of every key
+retires the whole generation at once and the orphans expire on their own.
+
+**A bug the cache tests caught.** The invalidation signals did not fire at all
+on the first attempt:
+
+```python
+@receiver(post_save, sender=model)      # weak=True by default
+def _catalogue_changed(sender, **kwargs): ...
+```
+
+Django holds signal receivers weakly, and these were local functions inside the
+registration helper -- garbage collected the moment it returned. Nothing
+errored. The cache simply never expired, and every test that asserted on a
+*connected signal* would have passed. The ones that asserted on the outcome of
+an edit did not.
+
+### Throttling was decorative
+
+Throttle classes had been attached to views since the beginning. With no
+`DEFAULT_THROTTLE_RATES`, DRF resolves `rate = None`, and `allow_request()`
+returns True immediately when the rate is None. Every endpoint advertised a
+limit it did not have.
+
+```
+login attempts on one account (limit 10/min):
+  [401, 401, 401, 401, 401, 401, 401, 401, 401, 401, 429, 429]
+{"error": {"code": "throttled", "message": "Request was throttled. Expected available in 56 seconds."}}
+different account still fine: 200
+```
+
+Counters live in Redis, not local memory. Local-memory throttling breaks the
+moment gunicorn forks a second worker: each process keeps its own tally, so a
+limit of 60/min silently becomes 60 per worker per minute -- here, 40x the
+number you configured.
+
+Login is limited **per account, not per IP**, which is a deliberate trade. An
+IP key rate-limits the wrong thing: the load harness signs in 300 distinct
+students from one host, indistinguishable from an attack by address and
+obviously fine by account. Per-IP limiting still matters against username
+enumeration, and it belongs at the reverse proxy where it can reject a request
+before it costs a worker.
+
+**A second trap.** The obvious way to test rates does not work:
+
+```python
+with override_settings(REST_FRAMEWORK={... "user": "3/min"}):   # does nothing
+```
+
+DRF binds `SimpleRateThrottle.THROTTLE_RATES = api_settings.DEFAULT_THROTTLE_RATES`
+at class-definition time. `api_settings` reloads on the `setting_changed`
+signal; the throttle class holds a reference to the original dict and never
+looks again. A test written that way passes while measuring the production
+rate.
+
+### Indexes: measured, and mostly deleted
+
+The schema pass added four indexes on paths that looked hot. The performance
+pass measured them, at the benchmark fixture and again at ten times the data:
+
+```
+scans      size   index                              (20,000 students)
+    0     10 MB   enrollment (student, registration)
+    0   3184 kB   enrollment (registration)
+    0   2360 kB   studenttermrecord (student, term)
+    0    104 kB   timeslot (educator, day)
+    1     40 kB   registration (term, is_active)      <- kept
+```
+
+Zero scans, 15.6 MB, and every one of them redundant. `(student, registration)`
+duplicates the index behind the `unique_enrollment_per_offering` constraint
+column for column; `(registration)` duplicates the index Django creates for the
+foreign key; `(student, term)` duplicates `unique_student_term_record`; and
+every query filters `TimeSlot` on educator alone, so the composite is never a
+better answer than the foreign key's own index.
+
+An index nothing reads is not free -- every insert and update maintains it, and
+registration week is almost entirely writes. Four dropped, one kept.
+
+The plans also explain why nothing new was worth adding. At this size Postgres
+chooses sequential scans over the 1,580-row `schedulepattern` and `timeslot`
+tables, and it is right to: a seq scan of 42 pages beats an index lookup plus
+heap fetches. An index added here would not be used, and adding one anyway is
+exactly the guesswork this step exists to avoid.
+
+### Still open
+
+Nothing from the defect table. `drf-spectacular`, a health endpoint and
+structured logging are next; nginx and multiple replicas after that.
+
+---
+
+## v7 — documentation, health, logging
+
+No performance claim. This pass is about a running system being legible from
+the outside: what the API accepts, whether it can serve traffic, and what
+happened during a request that failed.
+
+### The hand-written API document is gone
+
+`API.md` was 615 lines describing `Semester`, `AcademicYear` and
+`GlobalSettings` — none of which had existed for three schema revisions. It was
+accurate the day it was written and nothing ever told anyone otherwise. That is
+the failure mode of a document nothing verifies.
+
+`drf-spectacular` generates the schema from the serializers instead:
+
+```
+41 paths   83 operations   96 components   0 warnings
+by audience: admin 64, auth 6, student 6, educator 5, ops 2
+```
+
+Warnings matter more than they look. An unresolved type hint does not fail —
+it silently documents a structured response as `string`, and a client generated
+from that schema is wrong in a way nobody notices until runtime. Four appeared
+on the first run and all four are fixed:
+
+- `overallStats` was a hand-built dict inside a `SerializerMethodField`; it is
+  now a nested serializer with `source="*"`, which documents itself and removes
+  the last hand-assembled payload in the project
+- `registrationsByLevel` is a mapping keyed by course level, which no signature
+  can express — `@extend_schema_field` with a `DictField`
+- `RegistrationRequestSerializer` collided with the model serializer for
+  offerings, since `COMPONENT_SPLIT_REQUEST` derives a `RegistrationRequest`
+  component from `Registration`. Renamed to `RegistrationSubmission` — named
+  for the act, not the noun
+- `Course.type` and `Educator.type` are different enumerations sharing a field
+  name, which resolved to `TypeB0fEnum`
+
+Eight tests guard it, including one asserting **no component property contains
+an underscore** — if the camelCase serializer base ever stopped renaming, the
+schema would say so before a client did.
+
+One deliberate response change: `overallCGPA` became `overallCgpa`. It was the
+one key in the API that was not lowerCamelCase.
+
+### Liveness and readiness are different questions
+
+```
+GET /health/        {"status": "ok"}
+GET /health/ready/  {"status": "ok", "checks": {
+                       "database": {"ok": true, "latencyMs": 10.79},
+                       "cache":    {"ok": true, "latencyMs": 60.3}}}
+```
+
+Conflating them is how a rolling deploy takes a service down. Liveness says
+"this process is running, do not restart it" and touches no dependency —
+a probe that fails when the database blinks gets every replica killed at once.
+Readiness says "this process can serve traffic" and returns 503 if Postgres or
+Redis is unreachable, so the load balancer stops sending requests that cannot
+be answered.
+
+Two details worth stating. The cache probe **round-trips** rather than just
+writing: `django-redis` runs with `IGNORE_EXCEPTIONS`, so a dead Redis returns
+None instead of raising, and a `set()`-only probe would report a healthy cache
+that is not there. And a failed check reports the **exception class name, never
+the message** — this endpoint is unauthenticated, and a database error quotes
+SQL, hostnames and connection strings. A test asserts a planted
+`password=hunter2 host=internal.db.example.com` never reaches the response.
+
+### Structured logs, and an id that survives the hop
+
+```json
+{"timestamp": "2026-08-25T19:30:57.580Z", "level": "INFO",
+ "logger": "sisapi.request", "message": "request",
+ "requestId": "65620c7f950b46f1baff66b32aa85e0e",
+ "method": "GET", "path": "/health/ready/", "status": 200,
+ "durationMs": 89.82, "user": null}
+```
+
+Prose logs are fine while you are watching one process and useless across forty
+gunicorn workers interleaving output. One JSON object per line is indexable,
+and `requestId` ties together everything a single request logged.
+
+The id is taken from an inbound `X-Request-ID` when there is one, so a trace
+started at the load balancer survives into these logs rather than restarting at
+the application boundary, and it is echoed back so a caller reporting a failure
+can quote it. It arrives from the network and ends up in both a response header
+and every log line, so it is validated: anything that is not
+alphanumeric-with-dashes is discarded rather than sanitised, and a valid one is
+capped at 64 characters. Tested against header splitting (`id\r\nX-Injected:
+yes`), script tags, SQL, and a 500-character value.
+
+A `ContextVar` rather than thread-local storage — correct under sync workers
+and under async ones, where one thread may serve several requests.
+
+### Where I got the test wrong, not the code
+
+Two of these tests failed first and the code was right both times.
+
+The request-id test asserted that a 500-character value would be *replaced*.
+It is *truncated*, because it is alphanumeric and therefore plausible — a
+bounded prefix is still useful for correlating, and the cap is what stops one
+header inflating every log line. I had conflated "hostile" with "too long"; the
+tests now assert both behaviours separately.
+
+The health test asserted `security == [{}]` on the public endpoints.
+drf-spectacular expresses "no authentication" by **omitting** the key, which is
+correct OpenAPI when there is no top-level `security` requirement. The
+assertion is now the contrast — health has no security requirement, a protected
+endpoint has `[{"jwtAuth": []}]` — which is what would actually break if the
+health views ever inherited the project's default permissions.
+
+### State
+
+```
+290 tests, 10 s      green in three shuffled module orders
+96% coverage         100% on services/
+0 schema warnings    0 open defects
+```

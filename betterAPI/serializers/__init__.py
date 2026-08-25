@@ -9,10 +9,13 @@ see `base.py`.
 
 from .auth import (  # noqa: F401
     ChangePasswordSerializer,
+    ErrorSerializer,
+    LivenessSerializer,
     CurrentUserSerializer,
     LoginSerializer,
     LogoutSerializer,
     MessageSerializer,
+    ReadinessSerializer,
     UserCreatedSerializer,
     UserCreationSerializer,
 )
@@ -33,6 +36,7 @@ from .crud import (  # noqa: F401
 )
 from .educator import (  # noqa: F401
     EducatorCoursesSerializer,
+    GradeBatchResultSerializer,
     EducatorInfoSerializer,
     EducatorTimetableSerializer,
     GradeChangeSerializer,
@@ -43,7 +47,7 @@ from .student import (  # noqa: F401
     AvailabilitySerializer,
     CurrentTermReportSerializer,
     RegistrationReceiptSerializer,
-    RegistrationRequestSerializer,
+    RegistrationSubmissionSerializer,
     StudentInfoSerializer,
     StudentTimetableSerializer,
     TranscriptSerializer,

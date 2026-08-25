@@ -6,16 +6,19 @@ N+1, and no amount of caching or hardware fixes that -- it only moves the cost.
 These tests measure each endpoint twice against different amounts of data and
 assert the count did not move.
 
-The ones that currently *do* move are marked `xfail(strict=True)`. That is
-deliberate: when the performance pass fixes them the test starts passing, and a
-strict xfail that passes is reported as a failure -- so the fix cannot land
-without someone coming back here and deleting the marker.
+Anything still marked `xfail(strict=True)` has not been fixed yet. The marker
+is not a way of ignoring a failure: a strict xfail that *passes* is reported as
+a failure, so a fix cannot land without someone coming back here and deleting
+the marker, and the N+1 cannot come back later without turning the suite red.
+Three of these started life as strict xfails and are now plain assertions.
 """
 
 import pytest
+from django.core.cache import cache
 from django.db import connection
 from django.test.utils import CaptureQueriesContext
 
+from ..pagination import DefaultPagination
 from .factories import (
     EducatorFactory,
     EnrollmentFactory,
@@ -28,6 +31,16 @@ pytestmark = pytest.mark.django_db
 
 
 def count_queries(client, url):
+    """
+    Queries for one cold request.
+
+    The cache is cleared first so both measurements in a test start from the
+    same place. Without it these tests measure the cache instead of the thing
+    they are about: the second call is a query cheaper simply because
+    `Term.current()` is warm, and a genuine N+1 could hide behind that
+    difference. Warm-cache behaviour has its own tests, in test_caching.py.
+    """
+    cache.clear()
     with CaptureQueriesContext(connection) as ctx:
         response = client.get(url)
     assert response.status_code == 200, response.content[:200]
@@ -71,11 +84,10 @@ def test_student_endpoints_do_not_scale_with_the_number_of_courses(
 
 
 # ---------------------------------------------------------------------------
-# Known N+1s. Each of these fails today, on purpose.
+# Endpoints that used to have an N+1
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.xfail(strict=True, reason="defect #16: two queries per enrolled student")
 def test_the_roster_does_not_scale_with_the_number_of_students(
     api, educator_user, educator, term, make_offering
 ):
@@ -92,7 +104,6 @@ def test_the_roster_does_not_scale_with_the_number_of_students(
     assert count_queries(client, url) == before
 
 
-@pytest.mark.xfail(strict=True, reason="defect #17: one COUNT per offering")
 def test_the_course_list_does_not_scale_with_the_number_of_offerings(
     api, educator_user, educator, term, make_offering
 ):
@@ -106,11 +117,6 @@ def test_the_course_list_does_not_scale_with_the_number_of_offerings(
     assert count_queries(client, "/educator/current-courses/") == before
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="defect #23: one prerequisite lookup per offering -- .values_list() "
-           "ignores the prefetch cache",
-)
 def test_availability_does_not_scale_with_the_number_of_offerings(
     api, student_user, term, make_offering
 ):
@@ -124,25 +130,48 @@ def test_availability_does_not_scale_with_the_number_of_offerings(
     assert count_queries(client, "/student/available-registrations/") == before
 
 
-@pytest.mark.xfail(strict=True, reason="defect #21: list endpoints are unpaginated")
 def test_list_endpoints_are_paginated(api, admin_user, department):
     for _ in range(5):
         StudentFactory(department=department)
 
     body = api(admin_user).get("/students/").json()
 
-    assert isinstance(body, dict) and "results" in body
+    assert set(body) == {"count", "next", "previous", "results"}
+    assert body["count"] == 5
 
 
-def test_an_unpaginated_list_currently_returns_every_row(api, admin_user, department):
+def test_a_page_is_capped_however_much_the_client_asks_for(api, admin_user, department):
     """
-    The behaviour the test above will replace. Pinned so the change is visible
-    rather than silent.
+    Without a ceiling, `?pageSize=` is the old unpaginated behaviour with extra
+    steps: anyone can ask for the whole table again and pin a worker doing it.
     """
     for _ in range(5):
         StudentFactory(department=department)
 
-    body = api(admin_user).get("/students/").json()
+    body = api(admin_user).get("/students/?pageSize=100000").json()
 
-    assert isinstance(body, list)
-    assert len(body) == 5
+    assert len(body["results"]) == 5  # fewer rows than the cap, so all of them
+    assert DefaultPagination.max_page_size == 200
+
+
+def test_pages_do_not_repeat_or_skip_rows(api, admin_user, department):
+    """
+    Pagination over an unordered queryset is undefined -- the database may
+    return rows in any order, so a row can appear on two pages or on none.
+    Walking every page must produce each row exactly once.
+    """
+    for _ in range(12):
+        StudentFactory(department=department)
+    client = api(admin_user)
+
+    seen = []
+    url = "/students/?pageSize=5"
+    while url:
+        body = client.get(url).json()
+        seen.extend(row["studentId"] for row in body["results"])
+        url = body["next"]
+        if url:
+            url = url[url.index("/students/"):]
+
+    assert len(seen) == 12
+    assert len(set(seen)) == 12, "a row appeared on more than one page"

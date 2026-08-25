@@ -1,5 +1,6 @@
 from django.conf import settings
 from django.contrib.auth.models import AbstractUser
+from django.core.cache import cache
 from django.core.exceptions import ValidationError
 from django.core.validators import (
     MaxLengthValidator,
@@ -186,7 +187,27 @@ class Term(models.Model):
 
     @classmethod
     def current(cls):
-        return cls.objects.filter(is_current=True).first()
+        """
+        The live term, cached.
+
+        Read on nearly every request and changed a few times a year, which is
+        as good as a caching case gets. "There is no current term" is cached
+        too -- it is a real answer, and leaving it a miss would make the
+        expensive path the common one during setup.
+
+        Invalidated by a post_save/post_delete signal, so the hour-long TTL is
+        a backstop rather than the mechanism (see caching.py).
+        """
+        from .caching import CURRENT_TERM_KEY, CURRENT_TERM_TTL, NO_TERM
+
+        cached = cache.get(CURRENT_TERM_KEY)
+        if cached is not None:
+            return None if cached == NO_TERM else cached
+
+        term = cls.objects.filter(is_current=True).first()
+        cache.set(CURRENT_TERM_KEY, term if term is not None else NO_TERM,
+                  CURRENT_TERM_TTL)
+        return term
 
     def __str__(self):
         return f"{self.get_season_display()} {self.year_name}"
@@ -339,7 +360,7 @@ class StudentTermRecord(models.Model):
                 fields=["student", "term"], name="unique_student_term_record"
             )
         ]
-        indexes = [models.Index(fields=["student", "term"])]
+        # (student, term) is already indexed by the unique constraint above.
 
     def __str__(self):
         return f"{self.student.name_en} - {self.term}"
@@ -475,7 +496,9 @@ class TimeSlot(models.Model):
                 fields=["pattern", "day", "start_period"], name="unique_slot_per_pattern"
             )
         ]
-        indexes = [models.Index(fields=["educator", "day"])]
+        # No (educator, day) index: every query filters on educator alone, so
+        # the foreign key's own index is what the planner picks. Measured at 0
+        # scans.
 
     def __str__(self):
         return (
@@ -546,10 +569,14 @@ class Enrollment(models.Model):
                 fields=["student", "registration"], name="unique_enrollment_per_offering"
             )
         ]
-        indexes = [
-            models.Index(fields=["student", "registration"]),
-            models.Index(fields=["registration"]),
-        ]
+        # No hand-written indexes here. The obvious two -- (student,
+        # registration) and (registration) -- were added in the schema pass and
+        # measured in the performance pass at 0 scans and 13 MB across a 20,000
+        # student dataset. Both were already covered: the first duplicates the
+        # index behind `unique_enrollment_per_offering` column for column, and
+        # the second duplicates the index Django creates for the foreign key.
+        # An index nothing reads is not free -- every insert and update
+        # maintains it.
 
     def __str__(self):
         return f"{self.student.name_en} - {self.registration.course.course_code}"

@@ -1,12 +1,17 @@
 from django.urls import path
-from rest_framework_simplejwt.views import TokenObtainPairView, TokenRefreshView
+from rest_framework_simplejwt.views import TokenRefreshView
 
 from .views import admin as admin_views
 from .views import auth as auth_views
 from .views import educator as educator_views
+from .views import ops as ops_views
 from .views import student as student_views
 
 urlpatterns = [
+    # Liveness and readiness are separate questions -- see views/ops.py.
+    path('health/', ops_views.HealthView.as_view(), name='health'),
+    path('health/ready/', ops_views.ReadinessView.as_view(), name='readiness'),
+
     # Current term (replaces the old GlobalSettings singleton)
     path('settings/', admin_views.CurrentTermView.as_view(), name='current-term'),
     path('current-semester/', admin_views.CurrentTermPublicView.as_view(), name='current-term-public'),
@@ -38,7 +43,7 @@ urlpatterns = [
 
     path('user/create/', auth_views.UserCreateView.as_view(), name='user-create'),
     path('auth/me/', auth_views.GetCurrentUser.as_view(), name='current-user'),
-    path('auth/login/', TokenObtainPairView.as_view(), name='token_obtain_pair'),
+    path('auth/login/', auth_views.LoginView.as_view(), name='token_obtain_pair'),
     path('auth/refresh/', TokenRefreshView.as_view(), name='token_refresh'),
     path('auth/change-password/', auth_views.ChangePasswordView.as_view(), name='change-password'),
     path('auth/logout/', auth_views.LogoutView.as_view(), name='logout'),

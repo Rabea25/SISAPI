@@ -39,9 +39,11 @@ that writes the counter some other way cannot oversell: the write is rejected.
 
 from dataclasses import dataclass, field
 
+from django.core.cache import cache
 from django.db import transaction
 from django.db.models import F, Sum
 
+from ..caching import CATALOGUE_TTL, catalogue_key
 from ..exceptions import RegistrationError
 from ..models import (
     PASSING_GRADES,
@@ -50,6 +52,7 @@ from ..models import (
     SchedulePattern,
     StudentTermRecord,
     TimeSlot,
+    is_passing,
 )
 
 __all__ = [
@@ -58,6 +61,7 @@ __all__ = [
     "RegistrationReceipt",
     "apply_registrations",
     "available_offerings",
+    "course_catalogue",
 ]
 
 
@@ -439,34 +443,56 @@ class Availability:
     total_eligible_courses: int
 
 
-def available_offerings(student, term):
+# --- the cached half ------------------------------------------------------
+#
+# Everything below the line is identical for every student in a cohort and
+# changes only when an administrator edits the timetable. Deliberately absent:
+# seat counts, and anything about a particular student.
+
+
+@dataclass
+class CataloguePattern:
+    pattern_id: int
+    pattern_name: str
+    pattern_type: str
+    capacity: int
+    time_slots: list[SlotOption] = field(default_factory=list)
+
+
+@dataclass
+class CatalogueCourse:
+    registration_id: int
+    course_code: str
+    course_name: str
+    credits: int
+    level: int
+    group_number: int
+    prerequisites: frozenset
+    patterns: list[CataloguePattern] = field(default_factory=list)
+
+
+def course_catalogue(term, departments):
     """
-    Everything this student could register for right now.
+    The term's offerings as visible to one set of departments.
 
-    Every rule the write path enforces is applied here too. The old version
-    applied none of them -- it did not check whether registration was even
-    open, ignored level and prerequisites, and reported total capacity rather
-    than free seats, so the UI could invite a student to register for a full
-    course they were not eligible for during a closed window.
+    Cached, because assembling it is the expensive part of the endpoint -- five
+    joins across offerings, sections, meeting times, educators and prerequisite
+    chains -- and the answer is the same for every student in the cohort. A
+    department of 400 students used to build it 400 times.
     """
-    passed = _passed_course_codes(student)
-    enrolled_now = set(
-        Enrollment.objects.filter(
-            student=student, registration__term=term
-        ).values_list("registration__course_id", flat=True)
-    )
+    key = catalogue_key(term.id, departments)
+    catalogue = cache.get(key)
+    if catalogue is None:
+        catalogue = _build_catalogue(term, departments)
+        cache.set(key, catalogue, CATALOGUE_TTL)
+    return catalogue
 
-    departments = [student.department_id]
-    if student.level > 0:
-        departments.append("GP")
 
+def _build_catalogue(term, departments):
     offerings = (
         Registration.objects.filter(
-            is_active=True,
-            term=term,
-            course__departments__code__in=departments,
+            is_active=True, term=term, course__departments__code__in=departments
         )
-        .exclude(course__course_code__in=passed)
         # A course reachable through two of the student's departments used to
         # come back twice, because filtering across a many-to-many joins one
         # row per match.
@@ -475,35 +501,109 @@ def available_offerings(student, term):
         .prefetch_related("course__prerequisites", "patterns__time_slots__educator")
     )
 
-    registered_hours = (
-        Enrollment.objects.filter(student=student, registration__term=term).aggregate(
-            total=Sum("registration__course__credits")
-        )["total"]
-        or 0
+    return [
+        CatalogueCourse(
+            registration_id=offering.id,
+            course_code=offering.course.course_code,
+            course_name=offering.course.course_name,
+            credits=offering.course.credits,
+            level=offering.course.level,
+            group_number=offering.group_number,
+            # .all() reads the prefetch cache; .values_list() does not -- it
+            # goes back to the database once per offering, and the prefetch
+            # above was loading rows nothing ever looked at.
+            prerequisites=frozenset(
+                p.course_code for p in offering.course.prerequisites.all()
+            ),
+            patterns=[
+                CataloguePattern(
+                    pattern_id=pattern.id,
+                    pattern_name=pattern.pattern_name,
+                    pattern_type=pattern.pattern_type,
+                    capacity=pattern.capacity,
+                    time_slots=[
+                        SlotOption(
+                            day=slot.day,
+                            day_name=slot.get_day_display(),
+                            start_period=slot.start_period,
+                            end_period=slot.end_period,
+                            location=slot.location,
+                            educator_id=slot.educator.educator_id if slot.educator else None,
+                            educator_name=slot.educator.name_en if slot.educator else None,
+                        )
+                        for slot in pattern.time_slots.all()
+                    ],
+                )
+                for pattern in offering.patterns.all()
+            ],
+        )
+        for offering in offerings
+    ]
+
+
+# --- the live half --------------------------------------------------------
+
+
+def available_offerings(student, term):
+    """
+    Everything this student could register for right now.
+
+    Every rule the write path enforces is applied here too. The old version
+    applied none of them -- it did not check whether registration was even
+    open, ignored level and prerequisites, and reported total capacity rather
+    than free seats, so the UI could invite a student to register for a full
+    course they were not eligible for during a closed registration window.
+
+    The catalogue comes from cache; seat counts never do. A cached seat count
+    is a student told to take a section that filled up thirty seconds ago, and
+    the whole point of the write path is that the answer to "is there room" is
+    only true at the instant it is written.
+    """
+    departments = [student.department_id]
+    if student.level > 0:
+        departments.append("GP")
+
+    catalogue = course_catalogue(term, departments)
+    seats_taken = _live_seat_counts(term)
+
+    # One pass over the student's record answers all three questions the
+    # filters below need -- what they have passed, what they are already in
+    # this term, and how many hours that comes to. They used to be three
+    # separate scans of the same rows.
+    history = Enrollment.objects.filter(student=student).values_list(
+        "registration__course_id",
+        "letter_grade",
+        "registration__term_id",
+        "registration__course__credits",
+    )
+    passed = {code for code, grade, _, _ in history if is_passing(grade)}
+    enrolled_now = {code for code, _, term_id, _ in history if term_id == term.id}
+    registered_hours = sum(
+        credits for _, _, term_id, credits in history if term_id == term.id
     )
 
     by_level = {}
     eligible = 0
-    for offering in offerings:
-        course = offering.course
-
+    for course in catalogue:
+        if course.course_code in passed:
+            continue
         if course.level and course.level > student.level:
             continue
-        if set(course.prerequisites.values_list("course_code", flat=True)) - passed:
+        if course.prerequisites - passed:
             continue
 
         eligible += 1
-        patterns = [_pattern_option(p) for p in offering.patterns.all()]
+        patterns = [_pattern_option(p, seats_taken.get(p.pattern_id, 0)) for p in course.patterns]
         seats = _bookable_seats(patterns)
 
         by_level.setdefault(course.level, []).append(
             CourseOption(
-                registration_id=offering.id,
+                registration_id=course.registration_id,
                 course_code=course.course_code,
                 course_name=course.course_name,
                 credits=course.credits,
                 level=course.level,
-                group_number=offering.group_number,
+                group_number=course.group_number,
                 is_enrolled=course.course_code in enrolled_now,
                 seats_remaining=seats,
                 is_full=seats == 0,
@@ -526,27 +626,26 @@ def available_offerings(student, term):
     )
 
 
-def _pattern_option(pattern):
+def _live_seat_counts(term):
+    """One query for the whole term. Never cached -- see available_offerings."""
+    return dict(
+        SchedulePattern.objects.filter(registration__term=term).values_list(
+            "id", "seats_taken"
+        )
+    )
+
+
+def _pattern_option(pattern, seats_taken):
+    remaining = max(pattern.capacity - seats_taken, 0)
     return PatternOption(
-        pattern_id=pattern.id,
+        pattern_id=pattern.pattern_id,
         pattern_name=pattern.pattern_name,
         pattern_type=pattern.pattern_type,
         capacity=pattern.capacity,
-        seats_taken=pattern.seats_taken,
-        seats_remaining=pattern.seats_remaining,
-        is_full=pattern.is_full,
-        time_slots=[
-            SlotOption(
-                day=slot.day,
-                day_name=slot.get_day_display(),
-                start_period=slot.start_period,
-                end_period=slot.end_period,
-                location=slot.location,
-                educator_id=slot.educator.educator_id if slot.educator else None,
-                educator_name=slot.educator.name_en if slot.educator else None,
-            )
-            for slot in pattern.time_slots.all()
-        ],
+        seats_taken=seats_taken,
+        seats_remaining=remaining,
+        is_full=remaining == 0,
+        time_slots=pattern.time_slots,
     )
 
 

@@ -142,3 +142,45 @@ class MessageSerializer(CamelCaseSerializer):
     """A bare acknowledgement, so even trivial responses go through a schema."""
 
     message = serializers.CharField()
+
+
+class ErrorDetailSerializer(CamelCaseSerializer):
+    code = serializers.CharField(
+        help_text="Stable, machine-readable. Branch on this, not on the message."
+    )
+    message = serializers.CharField(help_text="Human-readable. May change.")
+    details = serializers.DictField(
+        required=False,
+        help_text="Present only when there is more to say -- per-field "
+                  "validation errors, or the rejected items in a batch.",
+    )
+
+
+class ErrorSerializer(CamelCaseSerializer):
+    """
+    The one error shape, returned by every endpoint.
+
+    Before this, a failure could be `{"error": "..."}`, `{"detail": "..."}`,
+    `{"failed": [...]}`, or a 200 describing writes that had been rolled back.
+    """
+
+    error = ErrorDetailSerializer()
+
+
+class LivenessSerializer(CamelCaseSerializer):
+    status = serializers.CharField()
+
+
+class DependencyCheckSerializer(CamelCaseSerializer):
+    ok = serializers.BooleanField()
+    latency_ms = serializers.FloatField()
+    error = serializers.CharField(
+        required=False,
+        help_text="Exception class name only -- never the message, which can "
+                  "quote SQL and connection strings.",
+    )
+
+
+class ReadinessSerializer(CamelCaseSerializer):
+    status = serializers.ChoiceField(choices=["ok", "degraded"])
+    checks = serializers.DictField(child=DependencyCheckSerializer())

@@ -7,18 +7,21 @@ the aggregation, the grade arithmetic, the eligibility rules -- lives in
 `services/`, where it can be tested without an HTTP request.
 """
 
+from drf_spectacular.utils import extend_schema, extend_schema_view
 from rest_framework import generics, status
 from rest_framework.response import Response
 
 from .. import serializers
 from ..exceptions import ValidationFailed
 from ..permissions import IsStudent
+from ..throttling import RegistrationRateThrottle
 from ..services import registration as registration_service
 from ..services import timetable as timetable_service
 from ..services import transcript as transcript_service
 from .common import THROTTLES, current_term, student_of
 
 
+@extend_schema(tags=["student"], summary="The caller's own profile and standing")
 class StudentInfo(generics.RetrieveAPIView):
     throttle_classes = THROTTLES
     permission_classes = [IsStudent]
@@ -28,6 +31,7 @@ class StudentInfo(generics.RetrieveAPIView):
         return transcript_service.annotate_profile(student_of(self.request))
 
 
+@extend_schema(tags=["student"], summary="Full transcript, grouped by term")
 class StudentGrades(generics.RetrieveAPIView):
     """Full transcript, grouped by term."""
 
@@ -39,6 +43,7 @@ class StudentGrades(generics.RetrieveAPIView):
         return transcript_service.build_transcript(self.request.user.student)
 
 
+@extend_schema(tags=["student"], summary="The in-progress term")
 class StudentCurrentSemester(generics.RetrieveAPIView):
     throttle_classes = THROTTLES
     permission_classes = [IsStudent]
@@ -50,6 +55,18 @@ class StudentCurrentSemester(generics.RetrieveAPIView):
         )
 
 
+@extend_schema(
+    tags=["student"],
+    summary="What this student may register for right now",
+    description=(
+        "Applies every rule the write path applies -- the registration window, "
+        "level, prerequisites and remaining seats -- so the client cannot be "
+        "offered something the submit will reject.\n\n"
+        "`seatsRemaining` on a course is the number who could still take it: "
+        "a student takes one section of each type, so a course with one full "
+        "lab and one empty lab is not full."
+    ),
+)
 class AvailableRegistration(generics.RetrieveAPIView):
     throttle_classes = THROTTLES
     permission_classes = [IsStudent]
@@ -61,10 +78,30 @@ class AvailableRegistration(generics.RetrieveAPIView):
         )
 
 
+@extend_schema(
+    tags=["student"],
+    summary="Register for, change or drop courses",
+    description=(
+        "One all-or-nothing batch. Either every item applies or the "
+        "transaction rolls back and nothing changed, seats included.\n\n"
+        "An empty `schedulePatterns` list drops that course. Re-submitting an "
+        "unchanged selection is a no-op, so a client retrying after a timeout "
+        "cannot take a second seat."
+    ),
+    request=serializers.RegistrationSubmissionSerializer(many=True),
+    responses={
+        200: serializers.RegistrationReceiptSerializer,
+        400: serializers.ErrorSerializer,
+        403: serializers.ErrorSerializer,
+        409: serializers.ErrorSerializer,
+    },
+)
 class StudentRegistrationView(generics.GenericAPIView):
-    throttle_classes = THROTTLES
+    # Its own scope: the most expensive write in the system, and the one under
+    # real contention.
+    throttle_classes = [RegistrationRateThrottle]
     permission_classes = [IsStudent]
-    serializer_class = serializers.RegistrationRequestSerializer
+    serializer_class = serializers.RegistrationSubmissionSerializer
 
     def post(self, request, *args, **kwargs):
         request_serializer = self.get_serializer(data=request.data, many=True)
@@ -84,6 +121,7 @@ class StudentRegistrationView(generics.GenericAPIView):
         )
 
 
+@extend_schema(tags=["student"], summary="Weekly class schedule")
 class StudentTimetableView(generics.RetrieveAPIView):
     throttle_classes = THROTTLES
     permission_classes = [IsStudent]

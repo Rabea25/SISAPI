@@ -1,5 +1,6 @@
 """Response shapes for the student-facing endpoints."""
 
+from drf_spectacular.utils import extend_schema_field
 from rest_framework import serializers
 
 from ..models import Student
@@ -75,19 +76,26 @@ class CurrentTermSummarySerializer(TermResultSerializer):
     in_progress_courses = serializers.IntegerField()
 
 
+class OverallStatsSerializer(CamelCaseSerializer):
+    """
+    Transcript totals.
+
+    `source="*"` reads them off the Transcript itself, so this is a nested
+    shape in the JSON without being a nested object in Python -- and unlike the
+    hand-built dict it replaces, the schema generator can describe it.
+    """
+
+    total_credit_hours = serializers.IntegerField()
+    passed_credit_hours = serializers.IntegerField()
+    overall_cgpa = serializers.FloatField()
+    total_terms = serializers.IntegerField()
+
+
 class TranscriptSerializer(CamelCaseSerializer):
     student_id = serializers.CharField()
     student_name = serializers.CharField()
     academic_history = TermResultSerializer(many=True)
-    overall_stats = serializers.SerializerMethodField()
-
-    def get_overall_stats(self, obj):
-        return {
-            "totalCreditHours": obj.total_credit_hours,
-            "passedCreditHours": obj.passed_credit_hours,
-            "overallCGPA": obj.overall_cgpa,
-            "totalTerms": obj.total_terms,
-        }
+    overall_stats = OverallStatsSerializer(source="*")
 
 
 class CurrentTermReportSerializer(CamelCaseSerializer):
@@ -101,6 +109,13 @@ class CurrentTermReportSerializer(CamelCaseSerializer):
 # ---------------------------------------------------------------------------
 
 
+class EducatorRefSerializer(CamelCaseSerializer):
+    """Just enough of an educator to label a slot on a timetable."""
+
+    id = serializers.CharField()
+    name = serializers.CharField()
+
+
 class SlotOptionSerializer(CamelCaseSerializer):
     day = serializers.IntegerField()
     day_name = serializers.CharField()
@@ -109,7 +124,11 @@ class SlotOptionSerializer(CamelCaseSerializer):
     location = serializers.CharField(allow_null=True)
     educator = serializers.SerializerMethodField()
 
+    @extend_schema_field(EducatorRefSerializer(allow_null=True))
     def get_educator(self, obj):
+        # Null rather than an object with null fields: TimeSlot.educator is
+        # SET_NULL, so a class whose lecturer has left still meets -- it just
+        # has no assignee.
         if obj.educator_id is None:
             return None
         return {"id": obj.educator_id, "name": obj.educator_name}
@@ -150,6 +169,12 @@ class AvailabilitySerializer(CamelCaseSerializer):
     registrations_by_level = serializers.SerializerMethodField()
     total_eligible_courses = serializers.IntegerField()
 
+    @extend_schema_field(
+        serializers.DictField(
+            child=CourseOptionSerializer(many=True),
+            help_text="Keyed by course level.",
+        )
+    )
     def get_registrations_by_level(self, obj):
         # Keys are course levels, i.e. data rather than field names, so they
         # are left exactly as they are.
@@ -168,9 +193,12 @@ class PatternChoiceSerializer(CamelCaseSerializer):
     pattern_id = serializers.IntegerField()
 
 
-class RegistrationRequestSerializer(CamelCaseSerializer):
+class RegistrationSubmissionSerializer(CamelCaseSerializer):
     """
     What the client sends to /student/register/.
+
+    Named for the act, not the noun: `Registration` is already the model for a
+    course offering, and two schema components cannot share a name.
 
     Shape validation lives here so the service can assume well-formed input and
     concern itself only with rules. The old handler interleaved `isinstance`
