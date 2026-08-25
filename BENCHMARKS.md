@@ -369,3 +369,122 @@ still issues one COUNT per offering and `/educator/course/{id}/` still issues
 two queries per enrolled student. Fixing them here would have folded a
 performance win into a correctness change and left nothing to measure. They are
 the subject of the performance pass, with these numbers as the starting point.
+
+---
+
+## v3 — authentication & authorization
+
+No performance claim here; this phase closes an escalation path. Latency and
+query counts are unchanged (300 users: p50 1966 ms, oversell 0, counter drift 0).
+
+### The account is now linked to its profile
+
+Every student and educator endpoint used to resolve the caller like this:
+
+```python
+Student.objects.get(studentId=request.user.username)
+Educator.objects.get(educatorId=request.user.username)
+```
+
+That is a string that happens to match, not a foreign key, and nothing in the
+database enforced it. `studentId` and `educatorId` are separate five-character
+key spaces, so the same value can exist in both tables — and then the second
+lookup succeeds for a student:
+
+```
+Student pk='77777' and Educator pk='77777' both exist.
+
+  Student.objects.get(studentId='77777')   -> Mallory
+  Educator.objects.get(educatorId='77777') -> Prof Collide   <-- resolved, wrong person
+```
+
+With `User` carrying a real one-to-one, the account points at exactly one
+profile and the ambiguity has nowhere to live:
+
+```
+  user.role        = student
+  user.student_id  = '77777'
+  user.educator_id = None
+```
+
+Same account, attacking the endpoints of the educator sharing its id:
+
+| Request | Before | Now |
+|---|---|---|
+| `GET /educator/info/` | 200 | **403** |
+| `GET /educator/current-courses/` | 200 | **403** |
+| `GET /educator/course/{id}/` | 200 | **403** |
+| `PUT /educator/course/{id}/grades/` | 200 | **403** |
+
+### Authorization matrix
+
+Every endpoint below was previously reachable by any authenticated user.
+
+| Caller → endpoint | Result |
+|---|---|
+| student → `/educator/info/`, `/educator/current-courses/`, `/educator/timetable/` | 403 |
+| educator → `/student/info/`, `/student/grades/`, `/student/available-registrations/` | 403 |
+| educator → own course roster | 200 |
+| educator → another educator's roster | 403 |
+| educator → another educator's grade entry | 403 |
+| student → `/students/`, `/terms/`, `/enrollments/` (admin CRUD) | 403 |
+| Teaching Assistant → coursework marks | 200 |
+| Teaching Assistant → exam marks | 403 |
+
+A role/profile mismatch is refused by the database, not just by the
+application:
+
+```
+new row for relation "betterAPI_user" violates check constraint
+"user_role_matches_profile"
+```
+
+### Credentials
+
+The initial password was the national ID — a value printed on documents, stored
+in plain text in this same database, and never rotated. Accounts are now created
+with a random single-use password returned once to the administrator, and the
+holder must replace it before the API will answer anything else:
+
+```
+pending change -> /student/info/            403
+pending change -> /auth/change-password/    200
+after change   -> /student/info/            200
+```
+
+`nationalId` is no longer returned by `/student/info/`.
+
+### Tokens
+
+`/auth/login/` now returns identity alongside the tokens, so a client no longer
+has to call `/auth/me/` immediately afterwards just to find out who it is:
+
+```json
+{"access": "...", "refresh": "...", "role": "student",
+ "id": "10000", "name": "Student 0000", "mustChangePassword": false}
+```
+
+Access tokens dropped from 60 to 15 minutes. An access token cannot be revoked
+— it is valid until it expires regardless of what happens to the account — so
+its lifetime is exactly the window a leaked one stays useful. Refresh tokens are
+revocable and keep the longer life; `/auth/logout/` blacklists one:
+
+```
+logout                        200
+reuse revoked refresh token   401
+```
+
+### A trap worth recording
+
+The forced password change was first implemented as a permission listed in
+`DEFAULT_PERMISSION_CLASSES`. It did nothing. DRF's `permission_classes` on a
+view **replaces** the default list rather than adding to it, so the gate only
+covered views that declared no permissions of their own — which was none of the
+protected ones. Measured before the fix:
+
+```
+pending change -> /student/info/   200   <-- should have been 403
+```
+
+It now lives in the base class that `IsStudent`, `IsEducator` and `IsAdmin`
+inherit from, so a view cannot skip it by declaring its own permissions.

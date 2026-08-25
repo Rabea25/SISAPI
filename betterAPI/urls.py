@@ -37,6 +37,8 @@ urlpatterns = [
     path('auth/me/', views.GetCurrentUser.as_view(), name='current-user'),
     path('auth/login/', TokenObtainPairView.as_view(), name='token_obtain_pair'),
     path('auth/refresh/', TokenRefreshView.as_view(), name='token_refresh'),
+    path('auth/change-password/', views.ChangePasswordView.as_view(), name='change-password'),
+    path('auth/logout/', views.LogoutView.as_view(), name='logout'),
 
     path('students/', views.StudentListCreateView.as_view(), name='student-list-create'),
     path('student/info/', views.StudentInfo.as_view(), name='student-info'),

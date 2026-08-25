@@ -125,11 +125,19 @@ def main():
     print("\n" + "=" * 78)
     print("  Admin list endpoints (no pagination -- defect #21)")
     print("=" * 78)
-    from django.contrib.auth.models import User
+    # get_user_model(), not django.contrib.auth.models.User -- the project has
+    # its own AUTH_USER_MODEL now and the stock one has no table.
+    from django.contrib.auth import get_user_model
+    User = get_user_model()
     admin, _ = User.objects.get_or_create(
-        username="benchadmin", defaults={"is_staff": True, "is_superuser": True})
-    admin.is_staff = True; admin.is_superuser = True
-    admin.set_password(PASSWORD); admin.save()
+        username="benchadmin",
+        defaults={"is_staff": True, "is_superuser": True, "role": User.Role.ADMIN})
+    admin.is_staff = True
+    admin.is_superuser = True
+    admin.role = User.Role.ADMIN
+    admin.must_change_password = False
+    admin.set_password(PASSWORD)
+    admin.save()
     atok = token(c, "benchadmin")
     profile("all students", c, "GET", "/students/", atok)
     profile("all enrollments", c, "GET", "/enrollments/", atok)

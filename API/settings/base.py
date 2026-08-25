@@ -32,6 +32,9 @@ INSTALLED_APPS = [
     "django.contrib.messages",
     "django.contrib.staticfiles",
     "rest_framework",
+    # Stores revoked refresh tokens. Required for logout to actually revoke
+    # anything rather than just deleting the token client-side.
+    "rest_framework_simplejwt.token_blacklist",
     "corsheaders",
     "betterAPI",
 ]
@@ -94,12 +97,18 @@ DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 
 # --- DRF ---
 
+AUTH_USER_MODEL = "betterAPI.User"
+
 REST_FRAMEWORK = {
     "DEFAULT_AUTHENTICATION_CLASSES": [
         "rest_framework_simplejwt.authentication.JWTAuthentication",
     ],
     "DEFAULT_PERMISSION_CLASSES": [
         "rest_framework.permissions.IsAuthenticated",
+        # A forced first-password change is only forced if it is enforced
+        # globally; per-view opt-in means any view that forgets it is a way
+        # around it. The change-password endpoint opts out explicitly.
+        "betterAPI.permissions.PasswordChangeNotPending",
     ],
     # NOTE: throttle classes are attached to views but no DEFAULT_THROTTLE_RATES
     # is set, so DRF resolves rate=None and allow_request() always returns True.
@@ -109,13 +118,21 @@ REST_FRAMEWORK = {
 }
 
 SIMPLE_JWT = {
+    # 15 minutes, not an hour. An access token cannot be revoked -- it is valid
+    # until it expires, whatever happens to the account -- so its lifetime is
+    # the window an leaked token stays useful. Refresh tokens can be revoked,
+    # so they carry the longer life.
     "ACCESS_TOKEN_LIFETIME": timedelta(
-        minutes=env.int("ACCESS_TOKEN_LIFETIME_MINUTES", default=60)
+        minutes=env.int("ACCESS_TOKEN_LIFETIME_MINUTES", default=15)
     ),
     "REFRESH_TOKEN_LIFETIME": timedelta(
         days=env.int("REFRESH_TOKEN_LIFETIME_DAYS", default=1)
     ),
     "ROTATE_REFRESH_TOKENS": True,
+    # Without this, rotation issues a new refresh token but the old one keeps
+    # working -- so logout, and rotation itself, revoke nothing.
+    "BLACKLIST_AFTER_ROTATION": True,
+    "TOKEN_OBTAIN_SERIALIZER": "betterAPI.serializers.LoginSerializer",
 }
 
 

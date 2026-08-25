@@ -1,4 +1,5 @@
 from django.conf import settings
+from django.contrib.auth.models import AbstractUser
 from django.core.exceptions import ValidationError
 from django.core.validators import (
     MaxLengthValidator,
@@ -59,6 +60,76 @@ def letter_for_percentage(percentage):
         if percentage >= floor:
             return letter
     return "F"
+
+
+class User(AbstractUser):
+    """
+    The authenticated account.
+
+    Previously this was Django's stock User and the link to a domain record was
+    a naming convention: views did `Student.objects.get(studentId=request.user.username)`.
+    That is not a foreign key, it is a string that happens to match, and the
+    database never enforced it. Worse, studentId and educatorId are separate
+    five-character spaces, so a student whose id collided with an educator's
+    resolved successfully in `Educator.objects.get(educatorId=request.user.username)`
+    and could grade that educator's courses.
+
+    A real one-to-one makes the association explicit, enforced, and impossible
+    to satisfy by coincidence.
+    """
+
+    class Role(models.TextChoices):
+        STUDENT = "student", "Student"
+        EDUCATOR = "educator", "Educator"
+        ADMIN = "admin", "Admin"
+
+    role = models.CharField(max_length=10, choices=Role.choices, default=Role.ADMIN)
+    student = models.OneToOneField(
+        "Student", null=True, blank=True, on_delete=models.CASCADE, related_name="user"
+    )
+    educator = models.OneToOneField(
+        "Educator", null=True, blank=True, on_delete=models.CASCADE, related_name="user"
+    )
+    # Accounts are created with a generated password that must be replaced on
+    # first use. Until then every endpoint except the change-password one is
+    # refused.
+    must_change_password = models.BooleanField(default=True)
+
+    class Meta:
+        constraints = [
+            # The role and the attached profile cannot disagree. Without this a
+            # row could claim role="educator" while pointing at a Student, and
+            # every permission check downstream would be reasoning about a
+            # contradiction.
+            models.CheckConstraint(
+                condition=(
+                    models.Q(role="student", student__isnull=False, educator__isnull=True)
+                    | models.Q(role="educator", educator__isnull=False, student__isnull=True)
+                    | models.Q(role="admin", student__isnull=True, educator__isnull=True)
+                ),
+                name="user_role_matches_profile",
+            )
+        ]
+
+    @property
+    def is_student(self):
+        return self.role == self.Role.STUDENT and self.student_id is not None
+
+    @property
+    def is_educator(self):
+        return self.role == self.Role.EDUCATOR and self.educator_id is not None
+
+    @property
+    def profile_id(self):
+        return self.student_id or self.educator_id
+
+    @property
+    def display_name(self):
+        if self.student_id:
+            return self.student.nameEn
+        if self.educator_id:
+            return self.educator.nameEn
+        return self.get_username()
 
 
 class Term(models.Model):
@@ -455,13 +526,17 @@ class Enrollment(models.Model):
         max_length=2, choices=GRADE_CHOICES, blank=True, null=True
     )
     numericGrade = models.DecimalField(
-        max_digits=5, decimal_places=2, default=0, blank=True, null=True
+        max_digits=5, decimal_places=2, default=None, blank=True, null=True
     )
+    # Component marks default to NULL, not 0. "Not marked yet" and "scored
+    # zero" are different facts, and defaulting to 0 collapsed them: an exam
+    # that had not been sat counted as a zero, so entering coursework alone
+    # produced a failing letter grade that immediately dragged the GPA down.
     courseworkMax = models.SmallIntegerField(default=50, blank=True, null=True)
-    coursework = models.SmallIntegerField(default=0, blank=True, null=True)
+    coursework = models.SmallIntegerField(default=None, blank=True, null=True)
     examMax = models.SmallIntegerField(default=50, blank=True, null=True)
-    exam = models.SmallIntegerField(default=0, blank=True, null=True)
-    total = models.SmallIntegerField(default=0, blank=True, null=True)
+    exam = models.SmallIntegerField(default=None, blank=True, null=True)
+    total = models.SmallIntegerField(default=None, blank=True, null=True)
 
     class Meta:
         constraints = [
@@ -487,12 +562,29 @@ class Enrollment(models.Model):
     def is_passed(self):
         return is_passing(self.letterGrade)
 
+    @property
+    def is_graded(self):
+        """True once every component is in and a final letter grade exists."""
+        return self.coursework is not None and self.exam is not None
+
     def calculate_total_and_grade(self):
-        """Recompute total, letter grade and percentage from the component marks."""
-        if self.coursework is None or self.exam is None:
+        """
+        Recompute the running total, and the final grade once it is earned.
+
+        The running total reflects whatever has been entered so far, so a
+        student can see marks accumulate during the term. The *letter grade*
+        is only assigned when every component is present -- awarding one while
+        the exam is still unsat would be scoring an exam nobody has taken, and
+        that grade would then count toward the GPA.
+        """
+        entered = [v for v in (self.coursework, self.exam) if v is not None]
+        self.total = sum(entered) if entered else None
+
+        if not self.is_graded:
+            self.letterGrade = None
+            self.numericGrade = None
             return
 
-        self.total = (self.coursework or 0) + (self.exam or 0)
         max_total = (self.courseworkMax or 50) + (self.examMax or 50)
         percentage = (self.total / max_total) * 100 if max_total > 0 else 0
 

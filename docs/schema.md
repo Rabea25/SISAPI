@@ -213,6 +213,14 @@ UPDATE "betterAPI_schedulepattern"
 `CheckConstraint(seats_taken <= capacity)` backs it up. Application code can be
 bypassed by the next bug; the constraint cannot.
 
+**Unmarked is not zero.** `Enrollment.coursework` and `.exam` are nullable and
+default to NULL. A letter grade and a percentage are only assigned once every
+component is present, so a partially marked course carries a running `total`
+but no grade, and contributes nothing to the GPA. With these defaulting to 0,
+entering coursework alone scored the unsat exam as zero, stamped a failing
+grade, and counted it -- a student's GPA collapsed mid-term and recovered at
+the end.
+
 **What was deliberately left alone.** Field names are still mixed
 (`nameEn` beside `group_number`) and two educator endpoints still contain N+1
 queries. Renaming model fields before serializers own the JSON contract would

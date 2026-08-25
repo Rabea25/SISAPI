@@ -1,6 +1,8 @@
 from django.contrib import admin
+from django.contrib.auth.admin import UserAdmin as BaseUserAdmin
 
 from .models import (
+    User,
     Course,
     Department,
     Educator,
@@ -118,3 +120,19 @@ class GradeAuditLogAdmin(admin.ModelAdmin):
 
     def has_delete_permission(self, request, obj=None):
         return False
+
+
+@admin.register(User)
+class UserAdmin(BaseUserAdmin):
+    list_display = ("username", "role", "student", "educator",
+                    "must_change_password", "is_staff")
+    list_filter = ("role", "must_change_password", "is_staff", "is_superuser")
+    search_fields = ("username",)
+    list_select_related = ("student", "educator")
+    fieldsets = BaseUserAdmin.fieldsets + (
+        ("SIS profile", {"fields": ("role", "student", "educator",
+                                    "must_change_password")}),
+    )
+    add_fieldsets = BaseUserAdmin.add_fieldsets + (
+        ("SIS profile", {"fields": ("role", "student", "educator")}),
+    )

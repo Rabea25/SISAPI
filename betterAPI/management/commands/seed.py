@@ -17,8 +17,8 @@ hashing never enters the measured path.
 
 import random
 
+from django.contrib.auth import get_user_model
 from django.contrib.auth.hashers import make_password
-from django.contrib.auth.models import Group, User
 from django.core.management.base import BaseCommand
 from django.db import transaction
 from django.db.models import Count
@@ -38,6 +38,8 @@ from betterAPI.models import (
     Term,
     TimeSlot,
 )
+
+User = get_user_model()
 
 SEED = 20250901
 SEED_PASSWORD = "loadtest-pw"
@@ -255,29 +257,28 @@ class Command(BaseCommand):
         return list(Student.objects.all())
 
     def _users(self, students, educators, pw_hash):
-        for name in ("Student", "Educator"):
-            Group.objects.get_or_create(name=name)
-        student_group = Group.objects.get(name="Student")
-        educator_group = Group.objects.get(name="Educator")
+        """
+        Accounts linked to their profile by a real one-to-one, and tagged with
+        a role. Group membership no longer decides anything -- authorization
+        reads User.role and User.student / User.educator.
 
+        must_change_password is False for seeded accounts: the fixture exists
+        to be logged into by the load test, and a forced password change would
+        block every request it makes.
+        """
         existing = set(User.objects.values_list("username", flat=True))
         new = [
-            User(username=s.studentId, password=pw_hash, is_active=True)
+            User(username=s.studentId, password=pw_hash, is_active=True,
+                 role=User.Role.STUDENT, student=s, must_change_password=False)
             for s in students if s.studentId not in existing
         ] + [
-            User(username=e.educatorId, password=pw_hash, is_active=True)
+            User(username=e.educatorId, password=pw_hash, is_active=True,
+                 role=User.Role.EDUCATOR, educator=e, must_change_password=False)
             for e in educators if e.educatorId not in existing
         ]
         User.objects.bulk_create(new, batch_size=500)
-
-        sids = {s.studentId for s in students}
-        through = User.groups.through
-        links = []
-        for u in User.objects.filter(is_superuser=False).only("id", "username"):
-            gid = student_group.id if u.username in sids else educator_group.id
-            links.append(through(user_id=u.id, group_id=gid))
-        through.objects.bulk_create(links, ignore_conflicts=True, batch_size=500)
-        self.stdout.write(f"  users: {len(new)}")
+        self.stdout.write(f"  users: {len(new)} "
+                          f"({len(students)} student / {len(educators)} educator)")
 
     def _registrations(self, rng, courses, educators, terms):
         """

@@ -1,8 +1,10 @@
-from django.contrib.auth.models import Group, User
+import secrets
+
+from django.contrib.auth import get_user_model
 from django.db import transaction
 from django.db.models import Q, Sum
 from rest_framework import generics, status
-from rest_framework.permissions import IsAdminUser, IsAuthenticated
+from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.throttling import AnonRateThrottle, UserRateThrottle
 
@@ -21,9 +23,20 @@ from .models import (
     TimeSlot,
     is_passing,
 )
-from .permissions import IsEducator, IsStudent
+from rest_framework_simplejwt.exceptions import TokenError
+from rest_framework_simplejwt.tokens import RefreshToken
+
+from .permissions import (
+    CanEnterExamMarks,
+    IsAdmin,
+    IsEducator,
+    IsStudent,
+    TeachesRegistration,
+)
 from .services import gpa as gpa_service
 from .services.registration import RegistrationError, apply_registrations
+
+User = get_user_model()
 
 THROTTLES = [UserRateThrottle, AnonRateThrottle]
 
@@ -36,76 +49,76 @@ class StudentListCreateView(generics.ListCreateAPIView):
     throttle_classes = THROTTLES
     queryset = Student.objects.all()
     serializer_class = serializers.StudentSerializer
-    permission_classes = [IsAdminUser]
+    permission_classes = [IsAdmin]
 
 
 class StudentDetailView(generics.RetrieveUpdateDestroyAPIView):
     throttle_classes = THROTTLES
     queryset = Student.objects.all()
     serializer_class = serializers.StudentSerializer
-    permission_classes = [IsAdminUser]
+    permission_classes = [IsAdmin]
 
 
 class CourseListCreateView(generics.ListCreateAPIView):
     throttle_classes = THROTTLES
     queryset = Course.objects.all()
     serializer_class = serializers.CourseSerializer
-    permission_classes = [IsAdminUser]
+    permission_classes = [IsAdmin]
 
 
 class CourseDetailView(generics.RetrieveUpdateDestroyAPIView):
     throttle_classes = THROTTLES
     queryset = Course.objects.all()
     serializer_class = serializers.CourseSerializer
-    permission_classes = [IsAdminUser]
+    permission_classes = [IsAdmin]
 
 
 class EducatorListCreateView(generics.ListCreateAPIView):
     throttle_classes = THROTTLES
     queryset = Educator.objects.all()
     serializer_class = serializers.EducatorSerializer
-    permission_classes = [IsAdminUser]
+    permission_classes = [IsAdmin]
 
 
 class EducatorDetailView(generics.RetrieveUpdateDestroyAPIView):
     throttle_classes = THROTTLES
     queryset = Educator.objects.all()
     serializer_class = serializers.EducatorSerializer
-    permission_classes = [IsAdminUser]
+    permission_classes = [IsAdmin]
 
 
 class DepartmentListCreateView(generics.ListCreateAPIView):
     throttle_classes = THROTTLES
     queryset = Department.objects.all()
     serializer_class = serializers.DepartmentSerializer
-    permission_classes = [IsAdminUser]
+    permission_classes = [IsAdmin]
 
 
 class DepartmentDetailView(generics.RetrieveUpdateDestroyAPIView):
     throttle_classes = THROTTLES
     queryset = Department.objects.all()
     serializer_class = serializers.DepartmentSerializer
-    permission_classes = [IsAdminUser]
+    permission_classes = [IsAdmin]
 
 
 class TermListCreateView(generics.ListCreateAPIView):
     throttle_classes = THROTTLES
     queryset = Term.objects.all()
     serializer_class = serializers.TermSerializer
-    permission_classes = [IsAdminUser]
+    permission_classes = [IsAdmin]
 
 
 class TermDetailView(generics.RetrieveUpdateDestroyAPIView):
     throttle_classes = THROTTLES
     queryset = Term.objects.all()
     serializer_class = serializers.TermSerializer
-    permission_classes = [IsAdminUser]
+    permission_classes = [IsAdmin]
 
 
 class StudentTermRecordListCreateView(generics.ListCreateAPIView):
     throttle_classes = THROTTLES
     serializer_class = serializers.StudentTermRecordSerializer
-    permission_classes = [IsAdminUser]
+    permission_classes = [IsAdmin]
 
     def get_queryset(self):
         return StudentTermRecord.objects.select_related("student", "term")
@@ -114,7 +127,7 @@ class StudentTermRecordListCreateView(generics.ListCreateAPIView):
 class StudentTermRecordDetailView(generics.RetrieveUpdateDestroyAPIView):
     throttle_classes = THROTTLES
     serializer_class = serializers.StudentTermRecordSerializer
-    permission_classes = [IsAdminUser]
+    permission_classes = [IsAdmin]
 
     def get_queryset(self):
         return StudentTermRecord.objects.select_related("student", "term")
@@ -130,7 +143,7 @@ class CurrentTermView(generics.RetrieveUpdateAPIView):
     """
     throttle_classes = THROTTLES
     serializer_class = serializers.TermSerializer
-    permission_classes = [IsAdminUser]
+    permission_classes = [IsAdmin]
 
     def get_object(self):
         return Term.current()
@@ -148,7 +161,7 @@ class CurrentTermPublicView(generics.RetrieveAPIView):
 class RegistrationListCreateView(generics.ListCreateAPIView):
     throttle_classes = THROTTLES
     serializer_class = serializers.RegistrationSerializer
-    permission_classes = [IsAdminUser]
+    permission_classes = [IsAdmin]
 
     def get_queryset(self):
         return Registration.objects.select_related("course", "term").prefetch_related("patterns")
@@ -157,7 +170,7 @@ class RegistrationListCreateView(generics.ListCreateAPIView):
 class RegistrationDetailView(generics.RetrieveUpdateDestroyAPIView):
     throttle_classes = THROTTLES
     serializer_class = serializers.RegistrationSerializer
-    permission_classes = [IsAdminUser]
+    permission_classes = [IsAdmin]
 
     def get_queryset(self):
         return Registration.objects.select_related("course", "term").prefetch_related("patterns")
@@ -166,7 +179,7 @@ class RegistrationDetailView(generics.RetrieveUpdateDestroyAPIView):
 class EnrollmentListCreateView(generics.ListCreateAPIView):
     throttle_classes = THROTTLES
     serializer_class = serializers.EnrollmentSerializer
-    permission_classes = [IsAdminUser]
+    permission_classes = [IsAdmin]
 
     def get_queryset(self):
         return Enrollment.objects.select_related(
@@ -177,7 +190,7 @@ class EnrollmentListCreateView(generics.ListCreateAPIView):
 class EnrollmentDetailView(generics.RetrieveUpdateDestroyAPIView):
     throttle_classes = THROTTLES
     serializer_class = serializers.EnrollmentSerializer
-    permission_classes = [IsAdminUser]
+    permission_classes = [IsAdmin]
 
     def get_queryset(self):
         return Enrollment.objects.select_related(
@@ -188,7 +201,7 @@ class EnrollmentDetailView(generics.RetrieveUpdateDestroyAPIView):
 class SchedulePatternListCreateView(generics.ListCreateAPIView):
     throttle_classes = THROTTLES
     serializer_class = serializers.SchedulePatternSerializer
-    permission_classes = [IsAdminUser]
+    permission_classes = [IsAdmin]
 
     def get_queryset(self):
         return SchedulePattern.objects.select_related(
@@ -199,7 +212,7 @@ class SchedulePatternListCreateView(generics.ListCreateAPIView):
 class SchedulePatternDetailView(generics.RetrieveUpdateDestroyAPIView):
     throttle_classes = THROTTLES
     serializer_class = serializers.SchedulePatternSerializer
-    permission_classes = [IsAdminUser]
+    permission_classes = [IsAdmin]
 
     def get_queryset(self):
         return SchedulePattern.objects.select_related(
@@ -210,7 +223,7 @@ class SchedulePatternDetailView(generics.RetrieveUpdateDestroyAPIView):
 class TimeSlotListCreateView(generics.ListCreateAPIView):
     throttle_classes = THROTTLES
     serializer_class = serializers.TimeSlotSerializer
-    permission_classes = [IsAdminUser]
+    permission_classes = [IsAdmin]
 
     def get_queryset(self):
         return TimeSlot.objects.select_related("pattern__registration__course", "educator")
@@ -219,7 +232,7 @@ class TimeSlotListCreateView(generics.ListCreateAPIView):
 class TimeSlotDetailView(generics.RetrieveUpdateDestroyAPIView):
     throttle_classes = THROTTLES
     serializer_class = serializers.TimeSlotSerializer
-    permission_classes = [IsAdminUser]
+    permission_classes = [IsAdmin]
 
     def get_queryset(self):
         return TimeSlot.objects.select_related("pattern__registration__course", "educator")
@@ -231,57 +244,97 @@ class TimeSlotDetailView(generics.RetrieveUpdateDestroyAPIView):
 
 class UserCreateView(generics.CreateAPIView):
     serializer_class = serializers.UserCreationSerializer
-    permission_classes = [IsAdminUser]
+    permission_classes = [IsAdmin]
 
     def create(self, request, *args, **kwargs):
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
 
-        validated_data = serializer.validated_data
-        user_id = validated_data.get("id")
-        user_type = validated_data.get("type")
-        source_object = validated_data.get("source_object")
+        user_id = serializer.validated_data["id"]
+        user_type = serializer.validated_data["type"]
+        profile = serializer.validated_data["source_object"]
 
-        user = User.objects.create_user(
-            username=user_id, password=source_object.nationalId
-        )
-        group, _ = Group.objects.get_or_create(name=user_type.capitalize())
-        user.groups.add(group)
+        # The initial password is random and single-use, not the national ID.
+        # A national ID is a public-ish identifier printed on documents, it is
+        # stored in this same database in plain text, and it never changes --
+        # every property that disqualifies something from being a credential.
+        initial_password = secrets.token_urlsafe(12)
+
+        user = User(username=user_id, must_change_password=True)
+        if user_type == "student":
+            user.role = User.Role.STUDENT
+            user.student = profile
+        else:
+            user.role = User.Role.EDUCATOR
+            user.educator = profile
+        user.set_password(initial_password)
+        user.save()
 
         return Response(
-            {"message": f"Successfully created user for {user_type} '{user_id}'."},
+            {
+                "message": f"Created account for {user_type} '{user_id}'.",
+                # Shown once, to the administrator, for out-of-band delivery.
+                # It is never stored in readable form and cannot be retrieved
+                # again; the holder must replace it before using the API.
+                "initialPassword": initial_password,
+                "mustChangePassword": True,
+            },
             status=status.HTTP_201_CREATED,
         )
 
 
+class ChangePasswordView(generics.GenericAPIView):
+    serializer_class = serializers.ChangePasswordSerializer
+    # Opts out of PasswordChangeNotPending: this is the one endpoint an account
+    # with a pending change must still be able to reach.
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, *args, **kwargs):
+        serializer = self.get_serializer(data=request.data, context={"request": request})
+        serializer.is_valid(raise_exception=True)
+        serializer.save()
+        return Response({"message": "Password updated."}, status=status.HTTP_200_OK)
+
+
+class LogoutView(generics.GenericAPIView):
+    serializer_class = serializers.LogoutSerializer
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, *args, **kwargs):
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        try:
+            RefreshToken(serializer.validated_data["refresh"]).blacklist()
+        except TokenError:
+            return Response({"error": "Invalid or already-revoked token."},
+                            status=status.HTTP_400_BAD_REQUEST)
+        # Only the refresh token is revocable. The access token stays valid
+        # until it expires -- 15 minutes -- which is precisely why that
+        # lifetime is short.
+        return Response({"message": "Refresh token revoked."}, status=status.HTTP_200_OK)
+
+
 class GetCurrentUser(generics.RetrieveAPIView):
+    """
+    Who am I.
+
+    Two group lookups and two string-keyed queries became four attribute reads,
+    because the account now points at its profile. /auth/login/ returns the same
+    fields, so a client does not normally need this call at all.
+    """
     throttle_classes = THROTTLES
     permission_classes = [IsAuthenticated]
 
     def get(self, request, *args, **kwargs):
-        if request.user.groups.filter(name="Student").exists():
-            student = Student.objects.get(studentId=request.user.username)
-            return Response(
-                {"message": "Token is authenticated.", "id": student.studentId,
-                 "name": student.nameEn, "role": "student"},
-                status=status.HTTP_200_OK,
-            )
-        if request.user.groups.filter(name="Educator").exists():
-            # This branch used to read `student.studentId` -- a name that is
-            # only bound in the student branch above -- so every educator
-            # calling /auth/me/ got a NameError and a 500.
-            educator = Educator.objects.get(educatorId=request.user.username)
-            return Response(
-                {"message": "Token is authenticated.", "id": educator.educatorId,
-                 "name": educator.nameEn, "role": "educator"},
-                status=status.HTTP_200_OK,
-            )
-        if request.user.is_staff:
-            return Response(
-                {"message": "Token is authenticated.", "role": "admin"},
-                status=status.HTTP_200_OK,
-            )
-        return Response({"message": "User not found"}, status=status.HTTP_404_NOT_FOUND)
+        user = request.user
+        return Response({
+            "id": user.profile_id,
+            "username": user.get_username(),
+            "name": user.display_name,
+            "role": user.role,
+            "isStaff": user.is_staff,
+            "mustChangePassword": user.must_change_password,
+        }, status=status.HTTP_200_OK)
 
 
 # ===========================================================================
@@ -289,20 +342,29 @@ class GetCurrentUser(generics.RetrieveAPIView):
 # ===========================================================================
 
 def _get_student(request):
-    return Student.objects.select_related("department").get(
-        studentId=request.user.username
-    )
+    """
+    The Student attached to the authenticated account.
+
+    Was `Student.objects.get(studentId=request.user.username)`: a string lookup
+    the database never enforced. Because studentId and educatorId are separate
+    five-character key spaces, an educator whose id happened to match a
+    student's resolved here successfully. It is now a foreign key, and IsStudent
+    has already guaranteed it is set.
+    """
+    return Student.objects.select_related("department").get(pk=request.user.student_id)
+
+
+def _get_educator(request):
+    """The Educator attached to the authenticated account. See _get_student."""
+    return Educator.objects.select_related("department").get(pk=request.user.educator_id)
 
 
 class StudentInfo(generics.GenericAPIView):
     throttle_classes = THROTTLES
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsStudent]
 
     def get(self, request, *args, **kwargs):
-        try:
-            student = _get_student(request)
-        except Student.DoesNotExist:
-            return Response({"error": "Student not found"}, status=status.HTTP_404_NOT_FOUND)
+        student = _get_student(request)
 
         passed = student.enrollments.filter(
             letterGrade__isnull=False
@@ -331,7 +393,9 @@ class StudentInfo(generics.GenericAPIView):
             "religion": student.religion,
             "homePhone": student.homePhone,
             "zipcode": student.zipcode,
-            "nationalId": student.nationalId,
+            # nationalId deliberately omitted. It is government identity data
+            # that no screen in this API needs, and it was being handed to the
+            # client on every profile load.
             "status": student.get_status_display(),
             "level": student.level,
             "earnedHours": student.earnedHours,
@@ -352,13 +416,10 @@ class StudentInfo(generics.GenericAPIView):
 class StudentGrades(generics.GenericAPIView):
     """Full transcript, grouped by term."""
     throttle_classes = THROTTLES
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsStudent]
 
     def get(self, request, *args, **kwargs):
-        try:
-            student = Student.objects.get(studentId=request.user.username)
-        except Student.DoesNotExist:
-            return Response({"error": "Student not found"}, status=status.HTTP_404_NOT_FOUND)
+        student = request.user.student
 
         enrollments = Enrollment.objects.filter(student=student).select_related(
             "registration__course", "registration__term"
@@ -431,13 +492,10 @@ class StudentGrades(generics.GenericAPIView):
 
 class StudentCurrentSemester(generics.GenericAPIView):
     throttle_classes = THROTTLES
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsStudent]
 
     def get(self, request, *args, **kwargs):
-        try:
-            student = Student.objects.get(studentId=request.user.username)
-        except Student.DoesNotExist:
-            return Response({"error": "Student not found"}, status=status.HTTP_404_NOT_FOUND)
+        student = request.user.student
 
         term = Term.current()
         if term is None:
@@ -497,13 +555,10 @@ class StudentCurrentSemester(generics.GenericAPIView):
 
 class AvailableRegistration(generics.GenericAPIView):
     throttle_classes = THROTTLES
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsStudent]
 
     def get(self, request, *args, **kwargs):
-        try:
-            student = _get_student(request)
-        except Student.DoesNotExist:
-            return Response({"error": "Student not found"}, status=status.HTTP_404_NOT_FOUND)
+        student = _get_student(request)
 
         term = Term.current()
         if term is None:
@@ -591,6 +646,19 @@ class AvailableRegistration(generics.GenericAPIView):
                     } for slot in pattern.time_slots.all()],
                 })
 
+            # A student takes ONE section of each type, so the course is
+            # bookable while every type still has at least one open section.
+            # Taking the minimum across all patterns instead reported a course
+            # as full whenever any single lab filled up, even with a sibling
+            # lab sitting empty.
+            best_per_type = {}
+            for pattern in patterns_data:
+                kind = pattern["patternType"]
+                best_per_type[kind] = max(
+                    best_per_type.get(kind, 0), pattern["seatsRemaining"]
+                )
+            course_seats = min(best_per_type.values()) if best_per_type else 0
+
             by_level.setdefault(course.level, []).append({
                 "registrationId": offering.id,
                 "courseCode": course.courseCode,
@@ -599,9 +667,8 @@ class AvailableRegistration(generics.GenericAPIView):
                 "level": course.level,
                 "groupNumber": offering.group_number,
                 "isEnrolled": course.courseCode in enrolled_now,
-                "seatsRemaining": min(
-                    (p["seatsRemaining"] for p in patterns_data), default=0
-                ),
+                "seatsRemaining": course_seats,
+                "isFull": course_seats == 0,
                 "schedulePatterns": patterns_data,
             })
 
@@ -621,13 +688,10 @@ class AvailableRegistration(generics.GenericAPIView):
 
 
 class StudentRegistrationView(generics.CreateAPIView):
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsStudent]
 
     def post(self, request):
-        try:
-            student = _get_student(request)
-        except Student.DoesNotExist:
-            return Response({"error": "Student does not exist"}, status=status.HTTP_404_NOT_FOUND)
+        student = _get_student(request)
 
         try:
             payload = apply_registrations(student, request.data)
@@ -643,13 +707,10 @@ class StudentRegistrationView(generics.CreateAPIView):
 
 
 class StudentTimetableView(generics.RetrieveAPIView):
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsStudent]
 
     def get(self, request, *args, **kwargs):
-        try:
-            student = Student.objects.get(studentId=request.user.username)
-        except Student.DoesNotExist:
-            return Response({"detail": "Student not found."}, status=status.HTTP_404_NOT_FOUND)
+        student = request.user.student
 
         term = Term.current()
         if term is None:
@@ -694,15 +755,10 @@ class StudentTimetableView(generics.RetrieveAPIView):
 
 class EducatorInfo(generics.GenericAPIView):
     throttle_classes = THROTTLES
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsEducator]
 
     def get(self, request, *args, **kwargs):
-        try:
-            educator = Educator.objects.select_related("department").get(
-                educatorId=request.user.username
-            )
-        except Educator.DoesNotExist:
-            return Response({"error": "Educator not found"}, status=status.HTTP_404_NOT_FOUND)
+        educator = _get_educator(request)
 
         return Response({
             "educatorId": educator.educatorId,
@@ -722,15 +778,10 @@ class EducatorInfo(generics.GenericAPIView):
 
 class EducatorCoursesView(generics.GenericAPIView):
     throttle_classes = THROTTLES
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsEducator]
 
     def get(self, request, *args, **kwargs):
-        try:
-            educator = Educator.objects.select_related("department").get(
-                educatorId=request.user.username
-            )
-        except Educator.DoesNotExist:
-            return Response({"error": "Educator not found"}, status=status.HTTP_404_NOT_FOUND)
+        educator = _get_educator(request)
 
         term = Term.current()
         if term is None:
@@ -772,13 +823,10 @@ class EducatorCoursesView(generics.GenericAPIView):
 
 class EducatorCourseInfo(generics.GenericAPIView):
     throttle_classes = THROTTLES
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsEducator, TeachesRegistration]
 
     def get(self, request, registration_id, *args, **kwargs):
-        try:
-            educator = Educator.objects.get(educatorId=request.user.username)
-        except Educator.DoesNotExist:
-            return Response({"error": "Educator not found"}, status=status.HTTP_404_NOT_FOUND)
+        educator = request.user.educator
 
         try:
             registration = Registration.objects.select_related("course", "term").get(
@@ -787,9 +835,10 @@ class EducatorCourseInfo(generics.GenericAPIView):
         except Registration.DoesNotExist:
             return Response({"error": "Registration not found"}, status=status.HTTP_404_NOT_FOUND)
 
-        if not registration.patterns.filter(time_slots__educator=educator).exists():
-            return Response({"error": "You are not authorized to view this course"},
-                            status=status.HTTP_403_FORBIDDEN)
+        # Ownership is one rule with one definition (TeachesRegistration),
+        # applied through DRF's object-permission hook, rather than an ad-hoc
+        # .exists() re-implemented in each handler.
+        self.check_object_permissions(request, registration)
 
         enrollments = Enrollment.objects.filter(
             registration=registration
@@ -855,35 +904,22 @@ class EducatorCourseInfo(generics.GenericAPIView):
 class EducatorUpdateGrades(generics.GenericAPIView):
     """Batch grade entry. All updates land, or none do."""
     throttle_classes = THROTTLES
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsEducator, TeachesRegistration, CanEnterExamMarks]
 
     def put(self, request, registration_id, *args, **kwargs):
-        try:
-            educator = Educator.objects.get(educatorId=request.user.username)
-        except Educator.DoesNotExist:
-            return Response({"error": "Educator not found"}, status=status.HTTP_404_NOT_FOUND)
+        educator = request.user.educator
 
         try:
             registration = Registration.objects.select_related("term").get(id=registration_id)
         except Registration.DoesNotExist:
             return Response({"error": "Registration not found"}, status=status.HTTP_404_NOT_FOUND)
 
-        if not registration.patterns.filter(time_slots__educator=educator).exists():
-            return Response({"error": "You are not authorized to grade this course"},
-                            status=status.HTTP_403_FORBIDDEN)
+        self.check_object_permissions(request, registration)
 
         updates = request.data
         if not isinstance(updates, list) or not updates:
             return Response({"error": "Expected a non-empty list of grade updates."},
                             status=status.HTTP_400_BAD_REQUEST)
-
-        if educator.type == "Teaching Assistant":
-            for update in updates:
-                if isinstance(update, dict) and update.get("exam") is not None:
-                    return Response(
-                        {"error": "Teaching Assistants cannot update final exam grades"},
-                        status=status.HTTP_403_FORBIDDEN,
-                    )
 
         failures = []
         applied = []
@@ -987,13 +1023,10 @@ class _BatchFailed(Exception):
 
 class EducatorTimetableView(generics.GenericAPIView):
     throttle_classes = THROTTLES
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsEducator]
 
     def get(self, request, *args, **kwargs):
-        try:
-            educator = Educator.objects.get(educatorId=request.user.username)
-        except Educator.DoesNotExist:
-            return Response({"error": "Educator not found"}, status=status.HTTP_404_NOT_FOUND)
+        educator = request.user.educator
 
         term = Term.current()
         if term is None:
