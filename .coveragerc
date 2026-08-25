@@ -1,0 +1,15 @@
+# coverage.py does not read pytest.ini -- it looks for .coveragerc,
+# setup.cfg, tox.ini or pyproject.toml. Putting these sections in pytest.ini
+# parses fine and does nothing, which is how the test files ended up in the
+# first coverage report.
+[run]
+source = betterAPI
+omit =
+    */migrations/*
+    */tests/*
+    */__init__.py
+
+[report]
+exclude_lines =
+    pragma: no cover
+    raise NotImplementedError

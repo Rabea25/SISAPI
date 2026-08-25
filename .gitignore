@@ -7,3 +7,7 @@ venv/
 .vscode/
 .idea/
 *.swp
+# test artefacts
+.coverage
+htmlcov/
+.pytest_cache/

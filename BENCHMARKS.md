@@ -656,3 +656,152 @@ loop.
 Throttling is still inert (no `DEFAULT_THROTTLE_RATES`), list endpoints are
 still unpaginated, the two educator N+1s are still there by design, and there
 are still no tests. Those are the next two passes.
+
+---
+
+## v5 — tests
+
+The project had none. `tests.py` was the file `startapp` generates and nobody
+touched: three lines, one unused import.
+
+```
+235 tests, 8.9 s          231 passing, 4 failing on purpose (see below)
+services/  100% covered   (target was 80%)
+overall     96% covered
+```
+
+| | tests | |
+|---|---:|---|
+| `test_permissions.py` | 68 | who may call what, and the escalation this design closes |
+| `test_grade_scale.py` | 44 | letter boundaries, one pass/fail predicate |
+| `test_registration_rules.py` | 24 | every rule the write path enforces |
+| `test_api.py` | 18 | JSON envelope, error envelope, account lifecycle |
+| `test_regressions.py` | 17 | one per defect in the audit |
+| `test_grades.py` | 14 | marks, atomicity, the audit trail |
+| `test_gpa.py` | 11 | credit-weighted GPA, CGPA, retake policy |
+| `test_registration_flow.py` | 10 | retakes, all-or-nothing batches, availability |
+| `test_query_counts.py` | 9 | N+1 detection |
+| `test_timetable.py` | 7 | both timetables |
+| `test_seed.py` | 7 | the benchmark fixture still generates |
+| `test_concurrency.py` | 6 | the seat race |
+
+### The one test that matters
+
+Every other test in the suite would pass against the original code too. The
+check-then-write logic was correct right up to the moment two requests
+overlapped, and a test that runs one request at a time never gets there.
+
+`test_concurrency.py` releases N threads through a `threading.Barrier` and
+asserts three things: exactly `capacity` students got in, the enrollment rows
+agree with `seats_taken`, and every rejection said `full`. It runs under
+`django_db(transaction=True)` — the default fixture wraps each test in a
+transaction and rolls it back, so threads would never see each other's writes
+and the race could not happen.
+
+To confirm it can actually fail, `_claim_seats` was temporarily reverted to the
+original read-then-write sequence:
+
+```
+test_a_section_never_oversells[1-10]   assert 10 == 1
+test_a_section_never_oversells[3-8]    assert  8 == 3
+test_a_section_never_oversells[5-25]   assert 25 == 5
+test_the_last_seat_goes_...            assert 20 == 1
+4 failed, 2 passed
+```
+
+Every student got a seat every time, including twenty into a section with one.
+That is the bug the whole rewrite is about, reproduced on demand in four
+seconds — and worth more than a paragraph claiming it used to exist.
+
+Note which two still passed. The `CheckConstraint` test passed under the broken
+code, because twenty threads all reading `seats_taken = 0` and all writing `1`
+leave the counter at 1: no constraint violation, twenty enrollments, and a
+counter quietly lying about it. That is precisely why the test asserts the
+counter against `COUNT(*)` rather than trusting either on its own.
+
+### N+1s that cannot come back quietly
+
+The three known N+1s and the missing pagination each have a test asserting the
+property they violate — that the query count does not move when you add rows:
+
+```python
+@pytest.mark.xfail(strict=True, reason="defect #16: two queries per enrolled student")
+def test_the_roster_does_not_scale_with_the_number_of_students(...):
+    before = count_queries(client, url)
+    for _ in range(5):
+        enrol(StudentFactory(), registration, patterns)
+    assert count_queries(client, url) == before
+```
+
+`strict=True` is the point. These fail today, which is correct and expected.
+When the performance pass fixes them they start passing — and a strict xfail
+that passes is reported as a **failure**, so the fix cannot land without someone
+coming back and deleting the marker. The suite refuses to let a fix go
+unrecorded, and equally refuses to let the N+1 return later without turning red.
+
+### A fourth N+1, found by writing the tests
+
+The audit listed two. Pinning query counts turned up a third, in an endpoint
+that had already been rewritten:
+
+```
+21x  SELECT course_code FROM course INNER JOIN course_prerequisites ...
+```
+
+`available_offerings` prefetches `course__prerequisites` and then reads them
+with `.values_list()`, which does not use the prefetch cache — it issues a
+fresh query per offering. The prefetch was silently doing nothing. Logged as
+defect #23 and left for the performance pass with the other two; the test is
+already written and already xfailing.
+
+### Factories, and what they deliberately do not replace
+
+`factories.py` builds a valid row for every model, so a test states only the
+part it cares about — `StudentFactory(level=1)` says nothing about national IDs
+or addresses. `make_offering()` assembles a complete bookable offering in one
+call, laying slots out so an offering never clashes with itself; a fixture that
+violates the server's own conflict rule cannot be registered against, which is
+the bug that broke the first load test.
+
+The plan said to rebuild `manage.py seed` on top of them. **Not done, on
+purpose.** The seed is deterministic because every benchmark from v0 onward was
+taken against byte-identical data; regenerating that fixture through factories
+would quietly invalidate every before/after number in this file. Factories are
+for tests, the seed is a fixture with a different job, and the duplication
+between them is cheaper than the comparison it would destroy.
+
+### Two bugs the suite found in itself
+
+Worth recording, because both are the kind of thing that makes a test suite
+quietly stop meaning anything.
+
+**Coverage config that parsed fine and did nothing.** The `[coverage:run]`
+sections went into `pytest.ini`. coverage.py does not read `pytest.ini` — it
+looks for `.coveragerc`, `setup.cfg`, `tox.ini` or `pyproject.toml`. No error,
+no warning; the `omit` rules were simply ignored, so the test files counted
+themselves as covered and inflated the overall figure from 81% to 88%. Moved to
+`.coveragerc`.
+
+**An order-dependent factory.** Running the modules in reverse order failed
+four tests:
+
+```
+psycopg.errors.StringDataRightTruncation: value too long for type character varying(3)
+INSERT INTO "betterAPI_department" (...) VALUES ('Department 118', ..., 'D118')
+```
+
+`Department.code` is three characters and `DepartmentFactory` numbered them
+`D00`, `D01`, … Factory sequences are global to a pytest session, so past the
+hundredth department the code no longer fit — reachable in a suite this size,
+but only if the modules happened to run in an order that got there. Base-36
+gives 46,656 codes in the same three characters. The suite now passes in
+forward, reverse, and five shuffled module orders.
+
+### Test settings
+
+`API/settings/test.py` changes exactly two things, both about speed rather than
+behaviour: MD5 password hashing (Django's real hasher is slow *by design* —
+~100 ms a call) and a local-memory cache so the suite needs one service fewer.
+Postgres is not swapped for SQLite. It cannot be: SQLite's global write lock
+serialises the writes the concurrency test exists to overlap, so the test would
+pass against broken code.

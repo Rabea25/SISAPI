@@ -1,4 +1,7 @@
+# Test and development tooling. Not needed to run the API.
 -r requirements.txt
 
-# Load testing / profiling harness (loadtest/)
-requests>=2.32
+pytest==9.1.1
+pytest-django==4.14.0
+pytest-cov==7.1.0
+factory_boy==3.3.3
