@@ -24,38 +24,38 @@ erDiagram
     Enrollment  }o--o{ SchedulePattern : "selected"
 
     GlobalSettings {
-        char current_academic_year "'2024-2025' -- a STRING"
-        char current_semester      "'fall' -- a STRING"
+        char current_academic_year "free text, e.g. 2024-2025"
+        char current_semester "free text, e.g. fall"
         bool registration_open
     }
     AcademicYear {
-        int  yearId PK
-        FK   student "per-student row"
-        char yearName "'2024-2025' -- a STRING"
+        int yearId PK
+        int student_id FK "one row per student"
+        char yearName "free text, string-matched"
     }
     Semester {
-        int     semesterId PK
-        FK      academicYear
-        char    semesterName
+        int semesterId PK
+        int academicYear_id FK "so also one per student"
+        char semesterName
         decimal gpa
         decimal cgpa
-        int     registeredHours
-        int     earnedHours
+        int registeredHours
+        int earnedHours
     }
     Registration {
-        int  id PK
-        FK   course
-        int  group_number
-        int  capacity
-        bool is_active
+        int id PK
+        int course_id FK
+        int group_number
+        int capacity
+        bool is_active "no term link at all"
     }
     Enrollment {
-        int     id PK
-        FK      student
-        FK      registration
-        FK      semester
+        int id PK
+        int student_id FK
+        int registration_id FK
+        int semester_id FK "term lives here, not on the offering"
         decimal numericGrade
-        char    letterGrade
+        char letterGrade
     }
 ```
 
@@ -116,52 +116,52 @@ erDiagram
     Enrollment  ||--o{ GradeAuditLog     : "grade changes"
 
     Term {
-        int  id PK
-        int  year_start "2024, i.e. 2024-2025"
-        char season "fall|spring|summer"
-        bool is_current "DB constraint: at most one true"
+        int id PK
+        int year_start "2024 means 2024-2025"
+        char season "fall, spring or summer"
+        bool is_current "at most one true, enforced by DB"
         bool registration_open
-        int  max_credit_hours "registration ceiling"
+        int max_credit_hours "registration ceiling"
     }
     StudentTermRecord {
-        int     id PK
-        FK      student
-        FK      term
+        int id PK
+        int student_id FK
+        int term_id FK
         decimal gpa
         decimal cgpa
-        int     registered_hours
-        int     earned_hours
+        int registered_hours
+        int earned_hours
     }
     Registration {
-        int  id PK
-        FK   course
-        FK   term "NEW -- offerings are term-scoped"
-        int  group_number
+        int id PK
+        int course_id FK
+        int term_id FK "NEW, offerings are term-scoped"
+        int group_number
         bool is_active
     }
     SchedulePattern {
-        int  id PK
-        FK   registration
-        int  capacity
-        int  seats_taken "NEW -- CHECK seats_taken <= capacity"
+        int id PK
+        int registration_id FK
+        int capacity
+        int seats_taken "NEW, CHECK seats_taken lte capacity"
     }
     Enrollment {
-        int     id PK
-        FK      student
-        FK      registration
-        int     attempt_number "NEW -- retakes"
-        bool    counts_toward_gpa "NEW -- retake policy"
+        int id PK
+        int student_id FK
+        int registration_id FK "term reached through here"
+        int attempt_number "NEW, retakes"
+        bool counts_toward_gpa "NEW, retake policy"
         decimal numericGrade
-        char    letterGrade "choices, one grade scale"
+        char letterGrade "choices, one grade scale"
     }
     GradeAuditLog {
-        int  id PK
-        FK   enrollment
-        FK   changed_by "auth user, SET_NULL"
-        int  old_coursework
-        int  new_coursework
-        int  old_exam
-        int  new_exam
+        int id PK
+        int enrollment_id FK
+        int changed_by_id FK "auth user, SET_NULL"
+        int old_coursework
+        int new_coursework
+        int old_exam
+        int new_exam
         char old_letter
         char new_letter
         datetime changed_at
