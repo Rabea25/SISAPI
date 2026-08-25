@@ -27,7 +27,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 os.environ.setdefault("DJANGO_SETTINGS_MODULE", "API.settings.dev")
 django.setup()
 
-from betterAPI.models import Enrollment, Registration, SchedulePattern  # noqa: E402
+from betterAPI.models import Enrollment, Registration, SchedulePattern, Term  # noqa: E402
 
 
 def pct(values, p):
@@ -51,18 +51,23 @@ def main():
                     help="Override the target pattern capacity (persisted).")
     args = ap.parse_args()
 
-    reg = Registration.objects.select_related("course").get(
-        course__courseCode=args.course, group_number=1)
+    term = Term.current()
+    reg = Registration.objects.select_related("course", "term").get(
+        course__courseCode=args.course, group_number=1, term=term)
     pattern = SchedulePattern.objects.get(registration=reg, pattern_type="LEC")
 
+    # Clean slate so repeated runs are comparable. seats_taken is reset with
+    # the enrollments it counts -- leaving a stale counter behind would make
+    # the next run start against a section that believes it is already full.
+    deleted = Enrollment.objects.filter(registration=reg).delete()[0]
     if args.set_capacity is not None:
         pattern.capacity = args.set_capacity
-        pattern.save(update_fields=["capacity"])
+    pattern.seats_taken = 0
+    pattern.save(update_fields=["capacity", "seats_taken"])
 
-    # Clean slate so repeated runs are comparable.
-    deleted = Enrollment.objects.filter(registration=reg).delete()[0]
     print(f"Target: {args.course} reg#{reg.id} pattern#{pattern.id} "
-          f"capacity={pattern.capacity}  (cleared {deleted} prior enrollments)")
+          f"term={term}  capacity={pattern.capacity}  "
+          f"(cleared {deleted} prior enrollments)")
     print(f"Users:  {args.users} concurrent\n")
 
     # ---- pre-flight: authenticate outside the measured window ----
@@ -107,7 +112,8 @@ def main():
             ok = False
             if r.status_code == 200:
                 try:
-                    ok = bool(r.json().get("successful"))
+                    ok = any(row.get("action") == "created"
+                             for row in r.json().get("results", []))
                 except Exception:
                     pass
             with lock:
@@ -135,9 +141,13 @@ def main():
             key = body.strip()[:120]
             errors[key] = errors.get(key, 0) + 1
 
-    actual = Enrollment.objects.filter(registration=reg).count()
     in_pattern = Enrollment.objects.filter(selected_patterns=pattern).count()
+    pattern.refresh_from_db()
     oversold = max(0, in_pattern - pattern.capacity)
+    # The denormalised counter and the enrollment rows are two independent
+    # records of the same fact. If they disagree, the counter is lying and the
+    # capacity check it guards is worthless.
+    drift = pattern.seats_taken - in_pattern
 
     print(f"\n{'='*62}\n  RESULT [{args.label}]\n{'='*62}")
     print(f"  wall clock          {wall:8.2f} s")
@@ -152,6 +162,8 @@ def main():
     print(f"\n  {'-'*58}")
     print(f"  pattern capacity    {pattern.capacity:8d}")
     print(f"  actually enrolled   {in_pattern:8d}")
+    print(f"  seats_taken counter {pattern.seats_taken:8d}")
+    print(f"  counter drift       {drift:8d}   <-- must be 0")
     print(f"  OVERSOLD            {oversold:8d}   <-- must be 0")
     print(f"  {'-'*58}")
     if errors:

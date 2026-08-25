@@ -1,3 +1,120 @@
 from django.contrib import admin
 
-# Register your models here.
+from .models import (
+    Course,
+    Department,
+    Educator,
+    Enrollment,
+    GradeAuditLog,
+    Registration,
+    SchedulePattern,
+    Student,
+    StudentTermRecord,
+    Term,
+    TimeSlot,
+)
+
+
+@admin.register(Term)
+class TermAdmin(admin.ModelAdmin):
+    list_display = ("__str__", "year_start", "season", "is_current",
+                    "registration_open", "max_credit_hours")
+    list_filter = ("season", "is_current", "registration_open")
+
+
+@admin.register(Department)
+class DepartmentAdmin(admin.ModelAdmin):
+    list_display = ("code", "name")
+    search_fields = ("code", "name")
+
+
+@admin.register(Student)
+class StudentAdmin(admin.ModelAdmin):
+    list_display = ("studentId", "nameEn", "department", "level", "earnedHours", "status")
+    list_filter = ("department", "level", "status")
+    search_fields = ("studentId", "nameEn", "nameAr", "email")
+    list_select_related = ("department",)
+
+
+@admin.register(Educator)
+class EducatorAdmin(admin.ModelAdmin):
+    list_display = ("educatorId", "nameEn", "type", "department")
+    list_filter = ("type", "department")
+    search_fields = ("educatorId", "nameEn", "nameAr", "email")
+    list_select_related = ("department",)
+
+
+@admin.register(Course)
+class CourseAdmin(admin.ModelAdmin):
+    list_display = ("courseCode", "courseName", "credits", "level", "type")
+    list_filter = ("level", "type", "departments")
+    search_fields = ("courseCode", "courseName")
+    filter_horizontal = ("prerequisites", "departments")
+
+
+@admin.register(StudentTermRecord)
+class StudentTermRecordAdmin(admin.ModelAdmin):
+    list_display = ("student", "term", "gpa", "cgpa", "registered_hours", "earned_hours")
+    list_filter = ("term",)
+    search_fields = ("student__studentId", "student__nameEn")
+    list_select_related = ("student", "term")
+
+
+class SchedulePatternInline(admin.TabularInline):
+    model = SchedulePattern
+    extra = 0
+    readonly_fields = ("seats_taken",)
+
+
+@admin.register(Registration)
+class RegistrationAdmin(admin.ModelAdmin):
+    list_display = ("__str__", "course", "term", "group_number", "is_active")
+    list_filter = ("term", "is_active")
+    search_fields = ("course__courseCode", "course__courseName")
+    list_select_related = ("course", "term")
+    inlines = [SchedulePatternInline]
+
+
+@admin.register(SchedulePattern)
+class SchedulePatternAdmin(admin.ModelAdmin):
+    list_display = ("__str__", "pattern_type", "capacity", "seats_taken", "seats_remaining")
+    list_filter = ("pattern_type", "registration__term")
+    search_fields = ("pattern_name", "registration__course__courseCode")
+    list_select_related = ("registration__course",)
+    # seats_taken is maintained by the registration service's conditional
+    # UPDATE. Editing it by hand here would let an admin walk straight past
+    # the capacity check.
+    readonly_fields = ("seats_taken",)
+
+
+@admin.register(TimeSlot)
+class TimeSlotAdmin(admin.ModelAdmin):
+    list_display = ("__str__", "day", "start_period", "end_period", "location", "educator")
+    list_filter = ("day", "educator")
+    list_select_related = ("pattern__registration__course", "educator")
+
+
+@admin.register(Enrollment)
+class EnrollmentAdmin(admin.ModelAdmin):
+    list_display = ("student", "registration", "attempt_number", "counts_toward_gpa",
+                    "letterGrade", "total")
+    list_filter = ("registration__term", "letterGrade", "counts_toward_gpa")
+    search_fields = ("student__studentId", "student__nameEn",
+                     "registration__course__courseCode")
+    list_select_related = ("student", "registration__course", "registration__term")
+    filter_horizontal = ("selected_patterns",)
+
+
+@admin.register(GradeAuditLog)
+class GradeAuditLogAdmin(admin.ModelAdmin):
+    list_display = ("enrollment", "changed_by", "changed_at",
+                    "old_letter", "new_letter")
+    list_filter = ("changed_at",)
+    search_fields = ("enrollment__student__studentId",)
+    list_select_related = ("enrollment__student", "changed_by")
+    # Append-only: an audit trail an admin can edit is not an audit trail.
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False

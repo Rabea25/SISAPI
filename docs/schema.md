@@ -1,6 +1,6 @@
 # Data model
 
-## Current
+## Before
 
 ```mermaid
 erDiagram
@@ -92,7 +92,7 @@ educator erases those classes from every student's timetable.
 
 ---
 
-## Proposed
+## After (implemented)
 
 ```mermaid
 erDiagram
@@ -117,10 +117,11 @@ erDiagram
 
     Term {
         int  id PK
-        int  year_start "2024"
+        int  year_start "2024, i.e. 2024-2025"
         char season "fall|spring|summer"
-        bool is_current "ONE global row is true"
+        bool is_current "DB constraint: at most one true"
         bool registration_open
+        int  max_credit_hours "registration ceiling"
     }
     StudentTermRecord {
         int     id PK
@@ -156,14 +157,18 @@ erDiagram
     GradeAuditLog {
         int  id PK
         FK   enrollment
-        FK   changed_by
-        char old_grade
-        char new_grade
+        FK   changed_by "auth user, SET_NULL"
+        int  old_coursework
+        int  new_coursework
+        int  old_exam
+        int  new_exam
+        char old_letter
+        char new_letter
         datetime changed_at
     }
 ```
 
-### What changes, and why
+### What changed, and why
 
 | Before | After | Fixes |
 |---|---|---|
@@ -182,3 +187,39 @@ current model conflates *"which term is this"* with *"how did this student do in
 it"*, which is why `Semester.calculate_gpa(self, student)` takes a `student`
 argument for a row that is already per-student — the confusion in the schema
 leaking upward into the API.
+
+---
+
+## Notes on the implementation
+
+**Capacity moved.** `Registration` no longer has a `capacity` column. Seats are
+allocated on `SchedulePattern`, which is the level students actually choose, and
+having a second capacity number one level up would have meant two sources of
+truth for the same fact.
+
+**The `is_current` singleton is enforced by the database**, not by a `save()`
+override: a partial unique index over rows where `is_current` is true. A bulk
+update cannot bypass it the way it could bypass model-level validation.
+
+**`seats_taken` is denormalised, and that is the point.** It exists so a seat
+can be claimed with one conditional statement:
+
+```sql
+UPDATE "betterAPI_schedulepattern"
+   SET seats_taken = seats_taken + 1
+ WHERE id = %s AND seats_taken < capacity
+```
+
+`CheckConstraint(seats_taken <= capacity)` backs it up. Application code can be
+bypassed by the next bug; the constraint cannot.
+
+**What was deliberately left alone.** Field names are still mixed
+(`nameEn` beside `group_number`) and two educator endpoints still contain N+1
+queries. Renaming model fields before serializers own the JSON contract would
+silently change every API response, and fixing the N+1s inside a correctness
+change would have left the performance work with nothing to measure. Both are
+scheduled, with numbers recorded in `BENCHMARKS.md`.
+
+**Migrations were squashed** from six to a single `0001_initial`. There is no
+production data to preserve, so the migration history was noise describing how a
+schema that no longer exists got to a state it is no longer in.

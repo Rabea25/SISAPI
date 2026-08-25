@@ -99,8 +99,14 @@ def main():
 
     # Pick the educator whose roster is largest -- that is where an N+1 hurts.
     best, best_n, best_reg = None, 0, None
+    from betterAPI.models import Term
+    current_term = Term.current()
     for e in Educator.objects.all()[:60]:
-        regs = Registration.objects.filter(patterns__time_slots__educator=e).distinct()
+        # Scoped to the current term so this matches what
+        # /educator/current-courses/ actually returns.
+        regs = Registration.objects.filter(
+            patterns__time_slots__educator=e, term=current_term
+        ).distinct()
         for r in regs:
             n = Enrollment.objects.filter(
                 registration=r, selected_patterns__time_slots__educator=e

@@ -16,15 +16,27 @@ hashing never enters the measured path.
 """
 
 import random
-from django.core.management.base import BaseCommand
+
 from django.contrib.auth.hashers import make_password
-from django.contrib.auth.models import User, Group
+from django.contrib.auth.models import Group, User
+from django.core.management.base import BaseCommand
 from django.db import transaction
+from django.db.models import Count
 
 from betterAPI.models import (
-    Student, Course, Department, Educator, Registration,
-    SchedulePattern, TimeSlot, GlobalSettings, AcademicYear,
-    Semester, Enrollment,
+    GRADE_POINTS,
+    PASSING_GRADES,
+    Course,
+    Department,
+    Educator,
+    Enrollment,
+    GradeAuditLog,
+    Registration,
+    SchedulePattern,
+    Student,
+    StudentTermRecord,
+    Term,
+    TimeSlot,
 )
 
 SEED = 20250901
@@ -36,19 +48,29 @@ SEED_PASSWORD = "loadtest-pw"
 CONTENDED_COURSE_CODE = "GP1010"
 CONTENDED_CAPACITY = 50
 
+# (year_start, season, is_current). Two completed terms then the live one, so
+# transcripts have history and the current term has in-progress courses.
+TERMS = [
+    (2023, "fall", False),
+    (2023, "spring", False),
+    (2024, "fall", True),
+]
+
 DEPARTMENTS = [
     ("CS", "Computer Science"),
     ("IS", "Information Systems"),
     ("IT", "Information Technology"),
     ("AI", "Artificial Intelligence"),
     ("SE", "Software Engineering"),
-    ("GP", "General Program"),  # university-wide; views.py:516 appends this
+    ("GP", "General Program"),  # university-wide; every student gets access
 ]
 
 EDUCATOR_TYPES = [
     "Teaching Assistant", "Lecturer", "Assistant Professor",
     "Associate Professor", "Professor",
 ]
+
+GRADES = ["A", "A-", "B+", "B", "B-", "C+", "C", "C-", "D+", "D", "F"]
 
 
 class Command(BaseCommand):
@@ -67,47 +89,43 @@ class Command(BaseCommand):
 
         if opts["reset"]:
             self.stdout.write("Resetting...")
-            # Raw SQL, not Enrollment.objects.all().delete(), because of
-            # defect #7: numericGrade is DecimalField(max_digits=3,
-            # decimal_places=2) but holds a percentage (0-100). Django's
-            # cascade collector SELECTs the rows before deleting them, and the
-            # decimal converter raises InvalidOperation on any value over 9.99.
-            # Kept as raw SQL because it must survive a database whose
-            # enrollment rows predate the numericGrade widening.
-            from django.db import connection as _conn
-            with _conn.cursor() as cur:
-                # Identifiers are double-quoted: the app label is "betterAPI",
-                # and Postgres folds unquoted identifiers to lower case, so the
-                # bare name would not resolve.
-                cur.execute('DELETE FROM "betterAPI_enrollment_selected_patterns"')
-                cur.execute('DELETE FROM "betterAPI_enrollment"')
+            # Order matters: Registration.term and StudentTermRecord.term are
+            # PROTECT, so terms cannot go until everything pointing at them has.
+            GradeAuditLog.objects.all().delete()
+            Enrollment.objects.all().delete()
             TimeSlot.objects.all().delete()
             SchedulePattern.objects.all().delete()
             Registration.objects.all().delete()
-            Semester.objects.all().delete()
-            AcademicYear.objects.all().delete()
+            StudentTermRecord.objects.all().delete()
+            Term.objects.all().delete()
             Course.objects.all().delete()
+            # Student.department / Educator.department are PROTECT now, so
+            # departments must outlive the people in them.
             Student.objects.all().delete()
             Educator.objects.all().delete()
             Department.objects.all().delete()
-            GlobalSettings.objects.all().delete()
             User.objects.filter(is_superuser=False).delete()
 
         pw_hash = make_password(SEED_PASSWORD)
 
+        terms = self._terms()
         depts = self._departments()
         educators = self._educators(rng, depts, opts["educators"])
         courses = self._courses(rng, depts, opts["courses"])
         students = self._students(rng, depts, opts["students"])
         self._users(students, educators, pw_hash)
-        regs = self._registrations(rng, courses, educators)
-        self._enrollments(rng, students, regs)
-        self._settings()
+        regs = self._registrations(rng, courses, educators, terms)
+        self._enrollments(rng, students, regs, terms)
+        self._sync_seats()
 
+        current = next(t for t in terms if t.is_current)
         self.stdout.write(self.style.SUCCESS(
             f"\nSeeded: {len(depts)} departments, {len(courses)} courses, "
             f"{len(educators)} educators, {len(students)} students, "
-            f"{len(regs)} registrations."
+            f"{len(regs)} offerings across {len(terms)} terms."
+        ))
+        self.stdout.write(self.style.SUCCESS(
+            f"Current term: {current} (registration_open={current.registration_open})"
         ))
         self.stdout.write(self.style.SUCCESS(
             f"Login: any studentId (10000..{10000 + opts['students'] - 1}) "
@@ -118,6 +136,18 @@ class Command(BaseCommand):
         ))
 
     # ---------- builders ----------
+
+    def _terms(self):
+        objs = []
+        for year, season, is_current in TERMS:
+            objs.append(Term(
+                year_start=year, season=season, is_current=is_current,
+                registration_open=is_current, max_credit_hours=21,
+            ))
+        Term.objects.bulk_create(objs, ignore_conflicts=True)
+        terms = sorted(Term.objects.all(), key=lambda t: t.sort_key)
+        self.stdout.write(f"  terms: {len(terms)}")
+        return terms
 
     def _departments(self):
         objs = [Department(code=c, name=n, desc=f"{n} department")
@@ -130,9 +160,8 @@ class Command(BaseCommand):
         codes = [c for c in depts if c != "GP"]
         objs = []
         for i in range(n):
-            eid = str(50000 + i)
             objs.append(Educator(
-                educatorId=eid,
+                educatorId=str(50000 + i),
                 nameEn=f"Educator {i:03d}",
                 nameAr=f"مدرس {i:03d}",
                 nationalId=f"29{i:012d}",
@@ -171,7 +200,6 @@ class Command(BaseCommand):
                 description=f"Auto-generated course {i:03d}.",
             ))
 
-        # bulk_create with a PK that is a natural key: dedupe first
         seen, deduped = set(), []
         for c in objs:
             if c.courseCode not in seen:
@@ -180,7 +208,6 @@ class Command(BaseCommand):
         Course.objects.bulk_create(deduped, ignore_conflicts=True)
         courses = list(Course.objects.all())
 
-        # department access (M2M)
         for c in courses:
             if c.courseCode == CONTENDED_COURSE_CODE:
                 c.departments.set([depts["GP"]])
@@ -188,7 +215,6 @@ class Command(BaseCommand):
                 picks = rng.sample(codes, rng.choice([1, 1, 2]))
                 c.departments.set([depts[p] for p in picks])
 
-        # prerequisite chains: a level-N course may require a level-(N-1) course
         by_level = {}
         for c in courses:
             by_level.setdefault(c.level, []).append(c)
@@ -206,7 +232,7 @@ class Command(BaseCommand):
         codes = [c for c in depts if c != "GP"]
         objs = []
         for i in range(n):
-            # level >= 1 so views.py:515 grants every student GP access
+            # level >= 1 so every student has GP access
             level = (i % 4) + 1
             objs.append(Student(
                 studentId=str(10000 + i),
@@ -229,7 +255,6 @@ class Command(BaseCommand):
         return list(Student.objects.all())
 
     def _users(self, students, educators, pw_hash):
-        # Groups the current UserCreateView expects to exist (views.py:222)
         for name in ("Student", "Educator"):
             Group.objects.get_or_create(name=name)
         student_group = Group.objects.get(name="Student")
@@ -254,135 +279,272 @@ class Command(BaseCommand):
         through.objects.bulk_create(links, ignore_conflicts=True, batch_size=500)
         self.stdout.write(f"  users: {len(new)}")
 
-    def _registrations(self, rng, courses, educators):
-        regs, patterns = [], []
-
+    def _registrations(self, rng, courses, educators, terms):
+        """
+        Offerings are term-scoped now, so the same course appears once per term
+        it was actually taught in. Past terms get one group per course (enough
+        to hang a transcript off); the current term gets the full 1-3 groups
+        students are registering into.
+        """
+        current = next(t for t in terms if t.is_current)
+        past = [t for t in terms if not t.is_current]
         contended = next(c for c in courses if c.courseCode == CONTENDED_COURSE_CODE)
-        regs.append(Registration(course=contended, group_number=1,
-                                 capacity=CONTENDED_CAPACITY, is_active=True))
-
         others = [c for c in courses if c.courseCode != CONTENDED_COURSE_CODE]
+
+        regs = [Registration(course=contended, term=current, group_number=1, is_active=True)]
         for c in others:
             for g in range(1, rng.choice([1, 2, 2, 3]) + 1):
-                regs.append(Registration(course=c, group_number=g,
-                                         capacity=rng.choice([40, 60, 60, 80]),
-                                         is_active=True))
-        Registration.objects.bulk_create(regs, ignore_conflicts=True, batch_size=500)
-        regs = list(Registration.objects.select_related("course").all())
+                regs.append(Registration(course=c, term=current, group_number=g, is_active=True))
+        for term in past:
+            for c in others:
+                regs.append(Registration(course=c, term=term, group_number=1, is_active=False))
 
+        Registration.objects.bulk_create(regs, ignore_conflicts=True, batch_size=500)
+        regs = list(Registration.objects.select_related("course", "term").all())
+
+        patterns = []
         for r in regs:
             is_contended = r.course.courseCode == CONTENDED_COURSE_CODE
-            # One lecture everyone attends, plus a lab or tutorial section.
+            base = CONTENDED_CAPACITY if is_contended else rng.choice([40, 60, 60, 80])
             patterns.append(SchedulePattern(
-                registration=r, pattern_name="Main Lecture", pattern_type="LEC",
-                capacity=CONTENDED_CAPACITY if is_contended else r.capacity,
+                registration=r, pattern_name="Main Lecture",
+                pattern_type="LEC", capacity=base,
             ))
             if not is_contended:
                 kind = rng.choice(["LAB", "TUT"])
                 for s in range(1, rng.choice([1, 2, 2]) + 1):
                     patterns.append(SchedulePattern(
                         registration=r, pattern_name=f"{kind} {s}",
-                        pattern_type=kind, capacity=max(10, r.capacity // 2),
+                        pattern_type=kind, capacity=max(10, base // 2),
                     ))
         SchedulePattern.objects.bulk_create(patterns, ignore_conflicts=True, batch_size=500)
 
+        # Timetable assignment. Two rules, both of which the previous purely
+        # random version broke: a course must not clash with itself (its own
+        # lecture and lab used to land on the same period), and the contended
+        # course must never clash with anything, or the load test would measure
+        # conflict rejections instead of seat contention.
+        #
+        # Ordinary teaching happens days 0-4, periods 1-10. Day 5 periods 11-12
+        # are reserved for the contended course alone.
         slots = []
-        for p in SchedulePattern.objects.select_related("registration").all():
-            day = rng.randint(0, 5)
-            start = rng.randint(1, 9)
-            slots.append(TimeSlot(
-                pattern=p, educator=rng.choice(educators), day=day,
-                start_period=start, end_period=start + rng.choice([1, 2]),
-                location=f"Hall {rng.randint(1, 40)}",
-            ))
+        by_reg = {}
+        for p in SchedulePattern.objects.select_related("registration__course").order_by("id"):
+            by_reg.setdefault(p.registration_id, []).append(p)
+
+        for reg_id, reg_patterns in by_reg.items():
+            is_contended = (
+                reg_patterns[0].registration.course.courseCode == CONTENDED_COURSE_CODE
+            )
+            if is_contended:
+                slots.append(TimeSlot(
+                    pattern=reg_patterns[0], educator=rng.choice(educators),
+                    day=5, start_period=11, end_period=12,
+                    location="Main Auditorium",
+                ))
+                continue
+
+            used = set()
+            for p in reg_patterns:
+                for _ in range(20):
+                    day = rng.randint(0, 4)
+                    start = rng.randint(1, 8)
+                    end = start + rng.choice([1, 2])
+                    cells = {(day, period) for period in range(start, end + 1)}
+                    if not (cells & used):
+                        used |= cells
+                        slots.append(TimeSlot(
+                            pattern=p, educator=rng.choice(educators), day=day,
+                            start_period=start, end_period=end,
+                            location=f"Hall {rng.randint(1, 40)}",
+                        ))
+                        break
         TimeSlot.objects.bulk_create(slots, ignore_conflicts=True, batch_size=500)
 
-        self.stdout.write(f"  registrations: {len(regs)}  "
+        self.stdout.write(f"  offerings: {len(regs)}  "
                           f"patterns: {len(patterns)}  timeslots: {len(slots)}")
         return regs
 
-    def _enrollments(self, rng, students, regs):
+    def _occupied_cells(self):
         """
-        Historic + current enrollments, so transcript and educator-roster
-        endpoints have realistic volume to be slow against.
+        (day, period) cells each offering costs a student, for the two patterns
+        the enrollment builder actually links. Used to keep generated schedules
+        internally consistent -- a fixture that violates the server's own
+        conflict rule cannot be registered against.
+        """
+        patterns_by_reg = {}
+        for p in SchedulePattern.objects.order_by("id"):
+            patterns_by_reg.setdefault(p.registration_id, []).append(p)
 
-        Note how much work this is: because AcademicYear and Semester are
-        per-student rows, representing ONE semester for 2000 students needs
-        2000 Semester rows matched by string comparison. That is the schema
-        flaw the schema rewrite removes, and it is visible right here in
-        the fixture.
+        slots_by_pattern = {}
+        for s in TimeSlot.objects.all():
+            slots_by_pattern.setdefault(s.pattern_id, []).append(s)
+
+        cells = {}
+        for reg_id, pats in patterns_by_reg.items():
+            occupied = set()
+            for p in pats[:2]:
+                for s in slots_by_pattern.get(p.id, []):
+                    occupied |= {(s.day, period)
+                                 for period in range(s.start_period, s.end_period + 1)}
+            cells[reg_id] = occupied
+        return cells
+
+    def _enrollments(self, rng, students, regs, terms):
         """
-        eligible = [r for r in regs if r.course.courseCode != CONTENDED_COURSE_CODE]
-        by_reg_patterns = {}
+        Two graded terms of history plus in-progress current-term courses.
+
+        Compare this with what the old schema demanded: representing these same
+        three terms for 2000 students needed 4000 AcademicYear rows and 6000
+        Semester rows, because both carried a `student` foreign key. Here it is
+        three Term rows plus one StudentTermRecord per student per term, and
+        the term a course belongs to is a foreign key rather than a string.
+        """
+        current = next(t for t in terms if t.is_current)
+        past = [t for t in terms if not t.is_current]
+
+        by_term = {}
+        for r in regs:
+            if r.course.courseCode == CONTENDED_COURSE_CODE:
+                continue  # left empty so the race starts from zero seats taken
+            by_term.setdefault(r.term_id, []).append(r)
+
+        patterns_by_reg = {}
         for p in SchedulePattern.objects.all():
-            by_reg_patterns.setdefault(p.registration_id, []).append(p)
+            patterns_by_reg.setdefault(p.registration_id, []).append(p)
 
-        years, sems = [], []
-        for s in students:
-            for yname in ("2023-2024", "2024-2025"):
-                years.append(AcademicYear(student=s, yearName=yname))
-        AcademicYear.objects.bulk_create(years, batch_size=1000)
+        credits = {c.courseCode: c.credits for c in Course.objects.all()}
 
-        year_map = {}
-        for ay in AcademicYear.objects.select_related("student").all():
-            year_map[(ay.student_id, ay.yearName)] = ay
+        enrollments = []
+        records = []
 
-        for s in students:
-            sems.append(Semester(academicYear=year_map[(s.studentId, "2023-2024")],
-                                 semesterName="fall"))
-            sems.append(Semester(academicYear=year_map[(s.studentId, "2023-2024")],
-                                 semesterName="spring"))
-            sems.append(Semester(academicYear=year_map[(s.studentId, "2024-2025")],
-                                 semesterName="fall"))
-        Semester.objects.bulk_create(sems, batch_size=1000)
-
-        sem_map = {}
-        for sem in Semester.objects.select_related("academicYear").all():
-            key = (sem.academicYear.student_id, sem.academicYear.yearName, sem.semesterName)
-            sem_map[key] = sem
-
-        GRADES = ["A", "A-", "B+", "B", "B-", "C+", "C", "C-", "D+", "D", "F"]
-        enrollments, links = [], []
-        through = Enrollment.selected_patterns.through
+        cells = self._occupied_cells()
 
         for s in students:
             taken = set()
-            for yname, sname, graded in (("2023-2024", "fall", True),
-                                         ("2023-2024", "spring", True),
-                                         ("2024-2025", "fall", False)):
-                sem = sem_map[(s.studentId, yname, sname)]
-                picks = rng.sample(eligible, 5)
-                for r in picks:
-                    if r.course_id in taken:
-                        continue
+            cumulative_points = 0.0
+            cumulative_credits = 0
+
+            for term in past:
+                pool = by_term[term.id]
+                # Clashes are only meaningful within a term -- last year's
+                # Tuesday morning does not block this year's.
+                occupied = set()
+                term_points = 0.0
+                term_credits = 0
+                term_earned = 0
+                for r in self._pick(rng, pool, 5, taken, occupied, cells):
                     taken.add(r.course_id)
-                    e = Enrollment(student=s, registration=r, semester=sem)
-                    if graded:
-                        g = rng.choice(GRADES)
-                        e.letterGrade = g
-                        e.coursework = rng.randint(20, 50)
-                        e.exam = rng.randint(15, 50)
-                        e.total = e.coursework + e.exam
+                    occupied |= cells.get(r.id, set())
+                    grade = rng.choice(GRADES)
+                    course_credits = credits[r.course_id]
+                    coursework = rng.randint(20, 50)
+                    exam = rng.randint(15, 50)
+                    enrollments.append(Enrollment(
+                        student=s, registration=r,
+                        letterGrade=grade, coursework=coursework, exam=exam,
+                        total=coursework + exam,
                         # numericGrade holds the percentage directly. This is
                         # what overflowed the original numeric(3,2) column
                         # (defect #7) the moment it met a real database.
-                        e.numericGrade = e.total
-                    enrollments.append(e)
-        Enrollment.objects.bulk_create(enrollments, batch_size=1000)
+                        numericGrade=coursework + exam,
+                    ))
+                    term_points += GRADE_POINTS[grade] * course_credits
+                    term_credits += course_credits
+                    if grade in PASSING_GRADES:
+                        term_earned += course_credits
 
+                cumulative_points += term_points
+                cumulative_credits += term_credits
+                records.append(StudentTermRecord(
+                    student=s, term=term,
+                    gpa=round(term_points / term_credits, 2) if term_credits else 0,
+                    cgpa=round(cumulative_points / cumulative_credits, 2)
+                    if cumulative_credits else 0,
+                    registered_hours=term_credits, earned_hours=term_earned,
+                ))
+
+            current_credits = 0
+            occupied = set()
+            for r in self._pick(rng, by_term[current.id], 4, taken, occupied, cells):
+                taken.add(r.course_id)
+                occupied |= cells.get(r.id, set())
+                current_credits += credits[r.course_id]
+                enrollments.append(Enrollment(student=s, registration=r))
+
+            records.append(StudentTermRecord(
+                student=s, term=current,
+                gpa=0,
+                cgpa=round(cumulative_points / cumulative_credits, 2)
+                if cumulative_credits else 0,
+                registered_hours=current_credits, earned_hours=0,
+            ))
+
+        Enrollment.objects.bulk_create(enrollments, batch_size=1000)
+        StudentTermRecord.objects.bulk_create(records, batch_size=1000)
+
+        through = Enrollment.selected_patterns.through
+        links = []
         for e in Enrollment.objects.only("id", "registration_id").iterator(chunk_size=2000):
-            pats = by_reg_patterns.get(e.registration_id, [])
-            for p in pats[:2]:
+            for p in patterns_by_reg.get(e.registration_id, [])[:2]:
                 links.append(through(enrollment_id=e.id, schedulepattern_id=p.id))
         through.objects.bulk_create(links, ignore_conflicts=True, batch_size=2000)
 
-        self.stdout.write(f"  academic years: {len(years)}  semesters: {len(sems)}  "
-                          f"enrollments: {len(enrollments)}  pattern links: {len(links)}")
+        self.stdout.write(f"  enrollments: {len(enrollments)}  "
+                          f"term records: {len(records)}  pattern links: {len(links)}")
 
-    def _settings(self):
-        GlobalSettings.objects.all().delete()
-        GlobalSettings.objects.create(
-            pk=1, current_academic_year="2024-2025",
-            current_semester="fall", registration_open=True,
+    @staticmethod
+    def _pick(rng, pool, count, taken, occupied, cells):
+        """
+        Choose up to `count` offerings that clash with neither each other nor
+        anything already on the student's timetable.
+        """
+        chosen = []
+        busy = set(occupied)
+        for r in rng.sample(pool, min(len(pool), count * 6)):
+            if len(chosen) >= count:
+                break
+            if r.course_id in taken or any(c.course_id == r.course_id for c in chosen):
+                continue
+            wants = cells.get(r.id, set())
+            if wants & busy:
+                continue
+            busy |= wants
+            chosen.append(r)
+        return chosen
+
+    def _sync_seats(self):
+        """
+        Backfill seats_taken from the enrollments just created.
+
+        Where the generated cohort is larger than the section's nominal
+        capacity, capacity is widened to match rather than dropping students:
+        a section that historically ran with N people had room for N. Without
+        this the CheckConstraint would (correctly) reject the fixture. The
+        contended section is exempt -- it stays at exactly CONTENDED_CAPACITY
+        with zero seats taken, which is what the load test measures against.
+        """
+        counts = dict(
+            SchedulePattern.objects.annotate(n=Count("enrollments"))
+            .values_list("id", "n")
         )
-        self.stdout.write("  global settings: registration_open=True")
+        patterns = list(SchedulePattern.objects.select_related("registration__course"))
+        widened = 0
+        for p in patterns:
+            taken = counts.get(p.id, 0)
+            p.seats_taken = taken
+            if taken > p.capacity:
+                p.capacity = taken + 5
+                widened += 1
+        SchedulePattern.objects.bulk_update(
+            patterns, ["seats_taken", "capacity"], batch_size=500
+        )
+
+        contended = SchedulePattern.objects.filter(
+            registration__course__courseCode=CONTENDED_COURSE_CODE
+        ).first()
+        self.stdout.write(
+            f"  seats backfilled: {sum(counts.values())} across {len(patterns)} "
+            f"patterns ({widened} capacities widened); contended section "
+            f"{contended.seats_taken}/{contended.capacity}"
+        )

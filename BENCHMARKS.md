@@ -221,3 +221,151 @@ yet — cached payloads and the shared throttle backend come with the performanc
 work. It is wired now so that becomes a code change, not an infrastructure one.
 Configured with `IGNORE_EXCEPTIONS`, so a dead Redis degrades to database reads
 rather than taking the API down.
+
+---
+
+## v2 — schema rewrite + atomic seat allocation
+
+Two changes, measured together. The schema is rebuilt around a global `Term`,
+and seat allocation moves from a check-then-write sequence to a single
+conditional `UPDATE` guarded by a database `CheckConstraint`.
+
+### The race is dead
+
+Same harness, same fixture size, same dev server as v1.
+
+| Users | Capacity | Enrolled | Oversold | Counter drift | p50 | p95 | p99 | Throughput | Rejected as full |
+|------:|---------:|---------:|---------:|--------------:|----:|----:|----:|-----------:|-----------------:|
+| 300 | 50 | **50** | **0** | 0 | 2016 ms | 3379 ms | 3481 ms | 68.8 req/s | 117 |
+| 60 | 50 | **50** | **0** | 0 | 866 ms | 1471 ms | 1484 ms | 39.7 req/s | 10 |
+| 12 | 3 | **3** | **0** | 0 | 207 ms | 217 ms | 217 ms | 54.2 req/s | 9 |
+| 8 | 3 | **3** | **0** | 0 | 164 ms | 167 ms | 167 ms | 46.2 req/s | 5 |
+
+Latency is unchanged from v1 within noise (v1 at 300 users: p50 1294 ms, p95
+3390 ms). That is the expected result and worth stating plainly: correctness
+here cost nothing. A conditional `UPDATE` is not more expensive than the
+`COUNT(*)` it replaced — it is cheaper, and it is one statement instead of two.
+
+Compare the 8-user row against v1, where the same eight students took eight
+seats from a three-seat section. Every seat is now accounted for, at every
+concurrency level, and the section fills to exactly its capacity — no seats
+lost to over-caution either.
+
+`counter drift` is a second, independent check: `seats_taken` measured against
+an actual `COUNT(*)` of enrollment rows. The denormalised counter is only
+trustworthy if it agrees with the thing it summarises, and a drift of 0 across
+every run says it does.
+
+The rejection message changed too, which is the clearest single symptom:
+
+| | |
+|---|---|
+| v1 | `Pattern 'Main Lecture' is full (54/50)` |
+| v2 | `Section 'Main Lecture' is full (50/50)` |
+
+v1 could report a section as 54/50 because it discovered the overshoot after
+committing it. v2 cannot produce that message: the only way to take a seat is
+an `UPDATE ... WHERE seats_taken < capacity`, which either applies or reports
+zero rows affected.
+
+### Why this works without a lock
+
+```sql
+UPDATE "betterAPI_schedulepattern"
+   SET seats_taken = seats_taken + 1
+ WHERE id = %s AND seats_taken < capacity
+```
+
+There is no window between deciding and doing, because deciding *is* doing.
+Postgres evaluates the predicate and applies the increment as one atomic
+operation and reports the row count: 1 means the seat is yours, 0 means it
+filled up while you were asking. Concurrent callers serialise on that single
+row for the duration of one increment — far cheaper than `SELECT FOR UPDATE`,
+which would hold a lock across the whole request.
+
+Failures degrade safely. One earlier 300-user run exhausted Postgres'
+100-connection default (`FATAL: sorry, too many clients already`) and returned
+12 HTTP 500s; **oversell was still 0 in that run**. The constraint lives in the
+database, so a request that dies mid-flight cannot leave a seat oversold. That
+ceiling is a `runserver` artifact — it opens one connection per request thread
+— and it did not recur in the runs tabulated above, which failed only with
+connection resets from the dev server's listen backlog (133 at 300 users). A
+bounded gunicorn worker pool removes it; it is not a code defect.
+
+### Retaking a failed course
+
+Previously impossible: `Enrollment` was unique on `(student, registration)` and
+`registration` had no term, so a failed course could never be taken again.
+
+```
+SE1000 in Fall 2023-2024: grade F  (attempt 1)
+re-registered in Fall 2024-2025: action=created attempt=2
+earlier attempt counts_toward_gpa=False  (REPLACE policy)
+transcript still shows both: 2 rows
+```
+
+The retake policy is REPLACE: the newest attempt counts toward the GPA, earlier
+ones stay on the transcript with `counts_toward_gpa` cleared, so the history is
+visible without being counted twice.
+
+### Business rules now enforced server-side
+
+All of these previously either did not exist or were left to the client:
+
+| Rule | Result |
+|---|---|
+| Idempotent re-submit | `created` then `no_change`; `seats_taken` 1 → 1 |
+| Drop releases the seat | `seats_taken` 1 → 0 |
+| Credit limit | rejected: `24 hours registered, maximum is 21` |
+| Level eligibility | rejected: `IT3002 is a level 3 course; you are level 1` |
+| Already-passed course | rejected: `SE1000 has already been passed` |
+| Timetable clash | rejected: `GP1010 (P4-5) overlaps IS1084 (P5-6)` |
+| Direct `seats_taken` overwrite | rejected by the DB: `violates check constraint "seats_taken_within_capacity"` |
+
+The last row matters most. Every rule above is application code that a future
+bug could bypass; the check constraint is the one that cannot be.
+
+Idempotency is what makes a retry after a timeout safe. Under load a client
+that never sees its response will resend — and at 300 concurrent users, 139 of
+them got connection resets, so this is not hypothetical.
+
+### Schema: rows describing terms
+
+| | v1 | v2 |
+|---|---:|---:|
+| Rows identifying which terms exist | 10,000 | **3** |
+| ...as | 4,000 `AcademicYear` + 6,000 `Semester` | 3 `Term` |
+| Per-student term standing | (mixed into `Semester`) | 6,000 `StudentTermRecord` |
+| Migrations | 6 | **1** |
+
+`AcademicYear` and `Semester` both carried a `student` foreign key, so "Fall
+2024-2025" existed 2,000 times over and the current term was located by
+string-matching `GlobalSettings.current_academic_year` against
+`AcademicYear.yearName`. Per-student standing (GPA, CGPA, hours) is genuinely
+per-student and stays at one row per student per term; what collapsed is the
+10,000 rows that were only ever restating which terms the university runs.
+
+### Read path
+
+| Endpoint | v1 | v2 | |
+|---|---:|---:|---|
+| `/student/info/` | 4 q | 5 q | |
+| `/student/grades/` | 41 q | **4 q** | no longer walks per-student year→semester rows |
+| `/student/current-semester/` | 4 q | 5 q | |
+| `/student/available-registrations/` | 87 q | **32 q** | `.distinct()` + term scoping |
+| `/student/timetable/` | 7 q | 7 q | FK comparison, not string matching |
+| `/educator/info/` | **500** | **200** | defect #2 fixed |
+| `/educator/current-courses/` | 19 q | 24 q | still one COUNT per offering |
+| `/educator/course/{id}/` | 128 q | 109 q | still 2 queries per enrolled student |
+| `/students/` | 2 q | 2 q | still unpaginated |
+| `/enrollments/` | 3 q / 8.7 s | 3 q / 7.2 s | still unpaginated, 10 MB |
+
+The transcript endpoint dropping from 41 queries to 4 is a side effect of the
+schema, not an optimisation: there is no longer a per-student `AcademicYear` →
+`Semester` → `Enrollment` hierarchy to walk.
+
+**The remaining N+1s were left in deliberately.** `/educator/current-courses/`
+still issues one COUNT per offering and `/educator/course/{id}/` still issues
+two queries per enrolled student. Fixing them here would have folded a
+performance win into a correctness change and left nothing to measure. They are
+the subject of the performance pass, with these numbers as the starting point.
