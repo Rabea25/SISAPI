@@ -11,3 +11,5 @@ venv/
 .coverage
 htmlcov/
 .pytest_cache/
+docs/NEXT.md
+docs/STUDY.md
