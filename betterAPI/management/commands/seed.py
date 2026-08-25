@@ -3,14 +3,14 @@ Deterministic seed data for benchmarking and local development.
 
 Run:  python manage.py seed --reset
 
-Determinism matters: the Phase 0 baseline and every later benchmark must run
+Determinism matters: the v0 baseline and every later benchmark must run
 against byte-identical data, or the before/after numbers mean nothing. Every
 random choice here is driven by a fixed-seed Random instance.
 
 NOTE ON PASSWORDS: every seeded user shares one password (SEED_PASSWORD) and
 one precomputed PBKDF2 hash. This is deliberate. Hashing 2000 passwords
 individually takes ~3 minutes, and more importantly the real app's
-"password == nationalId" scheme is being removed in Phase 5 anyway. The load
+"password == nationalId" scheme is being removed anyway. The load
 test authenticates once per virtual user and reuses the JWT, so password
 hashing never enters the measured path.
 """
@@ -72,12 +72,15 @@ class Command(BaseCommand):
             # decimal_places=2) but holds a percentage (0-100). Django's
             # cascade collector SELECTs the rows before deleting them, and the
             # decimal converter raises InvalidOperation on any value over 9.99.
-            # The field is fixed in Phase 3; until then even deleting these
-            # rows through the ORM is impossible.
+            # Kept as raw SQL because it must survive a database whose
+            # enrollment rows predate the numericGrade widening.
             from django.db import connection as _conn
             with _conn.cursor() as cur:
-                cur.execute("DELETE FROM betterAPI_enrollment_selected_patterns")
-                cur.execute("DELETE FROM betterAPI_enrollment")
+                # Identifiers are double-quoted: the app label is "betterAPI",
+                # and Postgres folds unquoted identifiers to lower case, so the
+                # bare name would not resolve.
+                cur.execute('DELETE FROM "betterAPI_enrollment_selected_patterns"')
+                cur.execute('DELETE FROM "betterAPI_enrollment"')
             TimeSlot.objects.all().delete()
             SchedulePattern.objects.all().delete()
             Registration.objects.all().delete()
@@ -306,7 +309,8 @@ class Command(BaseCommand):
         Note how much work this is: because AcademicYear and Semester are
         per-student rows, representing ONE semester for 2000 students needs
         2000 Semester rows matched by string comparison. That is the schema
-        flaw Phase 3 removes, and it is visible right here in the fixture.
+        flaw the schema rewrite removes, and it is visible right here in
+        the fixture.
         """
         eligible = [r for r in regs if r.course.courseCode != CONTENDED_COURSE_CODE]
         by_reg_patterns = {}
@@ -359,9 +363,9 @@ class Command(BaseCommand):
                         e.coursework = rng.randint(20, 50)
                         e.exam = rng.randint(15, 50)
                         e.total = e.coursework + e.exam
-                        # numericGrade is max_digits=3 (defect #7): a real
-                        # percentage will not fit. SQLite tolerates it; Postgres
-                        # will reject it in Phase 2. Kept honest on purpose.
+                        # numericGrade holds the percentage directly. This is
+                        # what overflowed the original numeric(3,2) column
+                        # (defect #7) the moment it met a real database.
                         e.numericGrade = e.total
                     enrollments.append(e)
         Enrollment.objects.bulk_create(enrollments, batch_size=1000)

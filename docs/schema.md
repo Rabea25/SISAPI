@@ -1,0 +1,184 @@
+# Data model
+
+## Current
+
+```mermaid
+erDiagram
+    Department  ||--o{ Student       : "has"
+    Department  ||--o{ Educator      : "has"
+    Department  }o--o{ Course        : "may offer"
+    Course      }o--o{ Course        : "prerequisite of"
+
+    Student     ||--o{ AcademicYear  : "owns"
+    AcademicYear||--o{ Semester      : "owns"
+    Semester    }o--o{ Course        : "courses (unused)"
+
+    Course      ||--o{ Registration  : "offered as"
+    Registration||--o{ SchedulePattern : "split into"
+    SchedulePattern ||--o{ TimeSlot  : "meets at"
+    Educator    ||--o{ TimeSlot      : "teaches"
+
+    Student     ||--o{ Enrollment    : "enrolls"
+    Registration||--o{ Enrollment    : "receives"
+    Semester    ||--o{ Enrollment    : "recorded in"
+    Enrollment  }o--o{ SchedulePattern : "selected"
+
+    GlobalSettings {
+        char current_academic_year "'2024-2025' -- a STRING"
+        char current_semester      "'fall' -- a STRING"
+        bool registration_open
+    }
+    AcademicYear {
+        int  yearId PK
+        FK   student "per-student row"
+        char yearName "'2024-2025' -- a STRING"
+    }
+    Semester {
+        int     semesterId PK
+        FK      academicYear
+        char    semesterName
+        decimal gpa
+        decimal cgpa
+        int     registeredHours
+        int     earnedHours
+    }
+    Registration {
+        int  id PK
+        FK   course
+        int  group_number
+        int  capacity
+        bool is_active
+    }
+    Enrollment {
+        int     id PK
+        FK      student
+        FK      registration
+        FK      semester
+        decimal numericGrade
+        char    letterGrade
+    }
+```
+
+### What is wrong with it
+
+**Terms are per-student rows.** `AcademicYear` has a `student` FK, and `Semester`
+hangs off `AcademicYear`. So "Fall 2024-2025" is not *a* row — it is 2,000 rows,
+one per student. The seed fixture makes this concrete: representing four years
+for 2,000 students costs **4,000 `AcademicYear` + 6,000 `Semester` rows** that
+between them describe about twelve real terms.
+
+**Which term is "now" is decided by string comparison.** `GlobalSettings` stores
+`current_academic_year` and `current_semester` as free text, and code finds a
+student's current term by matching those strings against `yearName` /
+`semesterName` (`views.py:743-746`). Nothing constrains the two sides to agree.
+A typo silently returns an empty timetable.
+
+**Course offerings have no term at all.** `Registration` lost its `semester` FK
+in migration `0003`, so an offering is eternal — there is no way to ask "what was
+offered in Spring 2024". `Enrollment` carries a `semester` FK instead, which
+means the term lives on the *enrollment* rather than on the thing being enrolled
+in. Two students can be in the same section in different semesters.
+
+**Retaking a failed course is impossible.** `Enrollment` is
+`unique_together (student, registration)`, and `registration` is not term-scoped.
+Fail CS101 group 1 and you can never register for CS101 group 1 again — the
+database forbids it. For a Student Information System this is a fatal omission.
+
+**`Semester.courses` is dead.** An M2M that nothing reads or writes.
+
+**Cascades delete real data.** `Student.department` is `CASCADE`: deleting a
+department deletes its students. `TimeSlot.educator` is `CASCADE`: deleting an
+educator erases those classes from every student's timetable.
+
+---
+
+## Proposed
+
+```mermaid
+erDiagram
+    Department  ||--o{ Student           : "has"
+    Department  ||--o{ Educator          : "has"
+    Department  }o--o{ Course            : "may offer"
+    Course      }o--o{ Course            : "prerequisite of"
+
+    Term        ||--o{ Registration      : "scopes"
+    Term        ||--o{ StudentTermRecord : "scopes"
+    Student     ||--o{ StudentTermRecord : "has one per term"
+
+    Course      ||--o{ Registration      : "offered as"
+    Registration||--o{ SchedulePattern   : "split into"
+    SchedulePattern ||--o{ TimeSlot      : "meets at"
+    Educator    |o--o{ TimeSlot          : "teaches"
+
+    Student     ||--o{ Enrollment        : "enrolls"
+    Registration||--o{ Enrollment        : "receives"
+    Enrollment  }o--o{ SchedulePattern   : "selected"
+    Enrollment  ||--o{ GradeAuditLog     : "grade changes"
+
+    Term {
+        int  id PK
+        int  year_start "2024"
+        char season "fall|spring|summer"
+        bool is_current "ONE global row is true"
+        bool registration_open
+    }
+    StudentTermRecord {
+        int     id PK
+        FK      student
+        FK      term
+        decimal gpa
+        decimal cgpa
+        int     registered_hours
+        int     earned_hours
+    }
+    Registration {
+        int  id PK
+        FK   course
+        FK   term "NEW -- offerings are term-scoped"
+        int  group_number
+        bool is_active
+    }
+    SchedulePattern {
+        int  id PK
+        FK   registration
+        int  capacity
+        int  seats_taken "NEW -- CHECK seats_taken <= capacity"
+    }
+    Enrollment {
+        int     id PK
+        FK      student
+        FK      registration
+        int     attempt_number "NEW -- retakes"
+        bool    counts_toward_gpa "NEW -- retake policy"
+        decimal numericGrade
+        char    letterGrade "choices, one grade scale"
+    }
+    GradeAuditLog {
+        int  id PK
+        FK   enrollment
+        FK   changed_by
+        char old_grade
+        char new_grade
+        datetime changed_at
+    }
+```
+
+### What changes, and why
+
+| Before | After | Fixes |
+|---|---|---|
+| `AcademicYear` + `Semester`, per student | `Term`, one global row per (year, season) | 10,000 rows collapse to ~12 |
+| `GlobalSettings` strings | `Term.is_current` flag | no more string matching |
+| `Semester` held GPA *and* identified the term | `StudentTermRecord` holds GPA; `Term` identifies the term | one row, one job |
+| `Registration` has no term | `Registration.term` FK, unique `(course, term, group_number)` | offerings become historical records |
+| `Enrollment.semester` FK | term reached through `registration` | term lives on the offering, not the enrollment |
+| unique `(student, registration)` | `registration` is term-scoped, plus `attempt_number` | **retakes become possible** |
+| capacity counted by `COUNT(*)` at request time | `seats_taken` column + `CHECK` constraint | the database enforces capacity |
+| `CASCADE` on department / educator | `PROTECT` / `SET_NULL` | deleting a department stops deleting students |
+| no grade history | `GradeAuditLog` | who changed which mark, when |
+
+The `Semester` → `Term` + `StudentTermRecord` split is the heart of it. The
+current model conflates *"which term is this"* with *"how did this student do in
+it"*, which is why `Semester.calculate_gpa(self, student)` takes a `student`
+argument for a row that is already per-student — the confusion in the schema
+leaking upward into the API.

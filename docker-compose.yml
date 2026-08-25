@@ -1,0 +1,49 @@
+# Dependencies only. The Django app runs natively on the host and connects
+# to these over localhost — see BENCHMARKS.md for why the app itself is not
+# containerised yet (deferred until horizontal scaling, along with nginx).
+#
+#   docker compose up -d
+#   docker compose ps          # both should report (healthy)
+#   docker compose down        # stop, keep data
+#   docker compose down -v     # stop and wipe the volumes
+
+services:
+  postgres:
+    image: postgres:16
+    container_name: sisapi-postgres
+    environment:
+      POSTGRES_DB: sisapi
+      POSTGRES_USER: sisapi
+      POSTGRES_PASSWORD: sisapi
+      # Off by default in the official image; without it every query plan
+      # in the EXPLAIN ANALYZE work would be measured against a
+      # cold, statistics-free database.
+      POSTGRES_INITDB_ARGS: "--data-checksums"
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U sisapi -d sisapi"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  redis:
+    image: redis:7
+    container_name: sisapi-redis
+    # No persistence: everything Redis holds here (cache entries, throttle
+    # counters) is derived state that is correct to lose on restart.
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    ports:
+      - "127.0.0.1:6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+volumes:
+  postgres_data:

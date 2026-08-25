@@ -306,7 +306,11 @@ class Enrollment(models.Model):
     
     # Grade fields
     letterGrade = models.CharField(max_length=2, blank=True, null=True)
-    numericGrade = models.DecimalField(max_digits=3, decimal_places=2, default=0.0, blank=True, null=True)
+    # Holds a percentage (0-100), not a 4.0-scale point value -- so it needs
+    # three integer digits, not one. Was numeric(3,2), whose ceiling is 9.99:
+    # Postgres rejected every real grade outright, and the SQLite backend
+    # quantized on read, which is why three endpoints were returning 500.
+    numericGrade = models.DecimalField(max_digits=5, decimal_places=2, default=0.0, blank=True, null=True)
     courseworkMax = models.SmallIntegerField(default=50, blank=True, null=True)
     coursework = models.SmallIntegerField(default=0, blank=True, null=True)
     examMax = models.SmallIntegerField(default=50, blank=True, null=True)

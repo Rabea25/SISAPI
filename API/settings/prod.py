@@ -22,7 +22,7 @@ SECURE_HSTS_SECONDS = env.int("SECURE_HSTS_SECONDS", default=31536000)  # 1 year
 SECURE_HSTS_INCLUDE_SUBDOMAINS = True
 SECURE_HSTS_PRELOAD = True
 
-# Behind a reverse proxy that terminates TLS (nginx, Phase 11), Django must be
+# Behind a reverse proxy that terminates TLS (nginx), Django must be
 # told how to recognise an originally-HTTPS request or SECURE_SSL_REDIRECT loops.
 SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
 

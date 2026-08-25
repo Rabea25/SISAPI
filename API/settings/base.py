@@ -103,8 +103,9 @@ REST_FRAMEWORK = {
     ],
     # NOTE: throttle classes are attached to views but no DEFAULT_THROTTLE_RATES
     # is set, so DRF resolves rate=None and allow_request() always returns True.
-    # Throttling is currently inert. Fixed in Phase 8, together with moving the
-    # throttle backend to Redis so counters are shared across gunicorn workers.
+    # Throttling is currently inert. Fixed in the performance pass, together
+    # with moving the throttle backend to Redis so counters are shared across
+    # gunicorn workers.
 }
 
 SIMPLE_JWT = {
@@ -116,3 +117,27 @@ SIMPLE_JWT = {
     ),
     "ROTATE_REFRESH_TOKENS": True,
 }
+
+
+# --- cache ---
+
+# Wired up so the connection is proven; nothing reads from it yet.
+# The performance pass adds the cached payloads (available-registrations,
+# GlobalSettings) and moves DRF's throttle counters here — local-memory
+# throttling silently breaks as soon as gunicorn forks a second worker,
+# because each process then keeps its own private counter.
+CACHES = {
+    "default": {
+        "BACKEND": "django_redis.cache.RedisCache",
+        "LOCATION": env("REDIS_URL", default="redis://127.0.0.1:6379/0"),
+        "OPTIONS": {
+            "CLIENT_CLASS": "django_redis.client.DefaultClient",
+            # A dead Redis must not take the API down with it. The cache is an
+            # optimisation; every read has a database fallback behind it.
+            "IGNORE_EXCEPTIONS": True,
+        },
+        "KEY_PREFIX": "sisapi",
+    }
+}
+
+DJANGO_REDIS_IGNORE_EXCEPTIONS = True
